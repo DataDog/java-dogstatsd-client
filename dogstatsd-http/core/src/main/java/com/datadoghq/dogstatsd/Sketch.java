@@ -7,8 +7,6 @@
 
 package com.datadoghq.dogstatsd;
 
-import java.util.Arrays;
-
 /**
  * Reusable DDSketch builder. Populates sum, min, max, count and distribution bins from
  * observations.
@@ -24,14 +22,14 @@ import java.util.Arrays;
  *
  * <p>Both give the same bins for the same observations, regardless of the order they are added in.
  *
- * <p>Bin counts are kept in pages of {@value #pageSize} counters indexed by key, allocated as
- * observations reach them, so adding an observation takes constant time. At most {@value #binLimit}
- * bins are reported, with 64-bit counters: when more are populated, {@link #bins} folds the lowest
- * ones into the lowest reported bin, prioritizing the accuracy of higher percentiles.
+ * <p>Bin counts are kept in pages of 256 counters indexed by key, allocated as observations reach
+ * them, so adding an observation takes constant time. At most {@value #binLimit} bins are reported,
+ * with 64-bit counters: when more are populated, {@link #bins(BinConsumer)} folds the lowest ones
+ * into the lowest reported bin, prioritizing the accuracy of higher percentiles.
  *
  * <p>Not thread safe: see {@link SketchRecorder} to record from several threads.
  */
-public class Sketch {
+public class Sketch extends Bins {
     static final double gamma = 130.0 / 128;
     static final double minValue = 1e-9;
     static final double logGamma = Math.log(gamma);
@@ -40,18 +38,14 @@ public class Sketch {
     static final short negInfKey = -posInfKey;
     static final int binLimit = 4096;
 
-    // Keys span [negInfKey, posInfKey]; index = key - keyOffset is in [1, 65535].
+    // Keys span [negInfKey, posInfKey]; their bin index, key - keyOffset, is in [1, 65535].
     static final int keyOffset = Short.MIN_VALUE;
-    static final int pageBits = 8;
-    static final int pageSize = 1 << pageBits;
-    static final int pageCount = 1 << (16 - pageBits);
+    static final int indexCount = 1 << 16;
 
-    long[][] pages = new long[pageCount][];
-    // Bit p is set when page p has non-zero bins, so that clearing and reading bins only visits
-    // those pages.
-    long[] usedPages = new long[pageCount / 64];
-    // Number of non-zero bins.
-    int populated;
+    /** Creates an empty sketch. */
+    public Sketch() {
+        super(indexCount);
+    }
 
     double min;
     double max;
@@ -161,9 +155,14 @@ public class Sketch {
         return Math.max(minValue, Math.exp((key - bias) * logGamma));
     }
 
-    /** Returns the key of the bin at the given page and position. */
-    static short keyAt(int page, int pos) {
-        return (short) (((page << pageBits) | pos) + keyOffset);
+    /** Returns the key of the bin at the given index. */
+    static short keyOf(int index) {
+        return (short) (index + keyOffset);
+    }
+
+    /** Returns the index of the bin for key. */
+    static int indexOf(short key) {
+        return key - keyOffset;
     }
 
     /** Receives (key, count) pairs from {@link #bins(BinConsumer)}. */
@@ -190,31 +189,23 @@ public class Sketch {
      *
      * @param consumer a consumer to feed sketch bins to.
      */
-    public void bins(BinConsumer consumer) {
-        int fold = populated - binLimit;
-        long folded = 0;
-        for (int w = 0; w < usedPages.length; w++) {
-            for (long used = usedPages[w]; used != 0; used &= used - 1) {
-                final int p = (w << 6) | Long.numberOfTrailingZeros(used);
-                final long[] page = pages[p];
-                for (int i = 0; i < pageSize; i++) {
-                    long c = page[i];
-                    if (c == 0) {
-                        continue;
-                    }
-                    if (fold > 0) {
-                        folded = satAdd(folded, c);
-                        fold--;
-                        continue;
-                    }
-                    if (folded != 0) {
-                        c = satAdd(c, folded);
+    public void bins(final BinConsumer consumer) {
+        forEachBin(
+                new Bins.Visitor() {
+                    int fold = populated - binLimit;
+                    long folded;
+
+                    @Override
+                    public void visit(int index, long count) {
+                        if (fold > 0) {
+                            folded = satAdd(folded, count);
+                            fold--;
+                            return;
+                        }
+                        consumer.consumeBin(keyOf(index), satAdd(count, folded));
                         folded = 0;
                     }
-                    consumer.consumeBin(keyAt(p, i), c);
-                }
-            }
-        }
+                });
     }
 
     /**
@@ -270,7 +261,7 @@ public class Sketch {
             lo = Math.min(lo, val);
             hi = Math.max(hi, val);
             sum += val / sampleRate;
-            increment(key(val), weight);
+            incrementIndex(key(val) - keyOffset, weight);
         }
         setSummary(lo, hi, observations.length, weight);
     }
@@ -300,7 +291,7 @@ public class Sketch {
             lo = Math.min(lo, val);
             hi = Math.max(hi, val);
             sum += val / sampleRate;
-            increment(key(val), weight);
+            incrementIndex(key(val) - keyOffset, weight);
         }
         setSummary(lo, hi, observations.length, weight);
     }
@@ -313,15 +304,7 @@ public class Sketch {
 
     /** Removes every observation from the sketch, so it can be reused for the next interval. */
     public void clear() {
-        if (populated > 0) {
-            for (int w = 0; w < usedPages.length; w++) {
-                for (long used = usedPages[w]; used != 0; used &= used - 1) {
-                    Arrays.fill(pages[(w << 6) | Long.numberOfTrailingZeros(used)], 0);
-                }
-                usedPages[w] = 0;
-            }
-        }
-        populated = 0;
+        clearBins();
         min = 0;
         max = 0;
         sum = 0;
@@ -342,19 +325,11 @@ public class Sketch {
         if (dst == this) {
             throw new IllegalArgumentException("cannot drain a sketch into itself");
         }
-        final long[][] dstPages = dst.pages;
-        final long[] dstUsedPages = dst.usedPages;
-        final int dstPopulated = dst.populated;
-        dst.pages = pages;
-        dst.usedPages = usedPages;
-        dst.populated = populated;
+        swapBins(dst);
         dst.min = min;
         dst.max = max;
         dst.sum = sum;
         dst.count = count;
-        pages = dstPages;
-        usedPages = dstUsedPages;
-        populated = dstPopulated;
         clear();
     }
 
@@ -392,7 +367,7 @@ public class Sketch {
             return;
         }
         addSummary(value, value, value * count, count);
-        increment(key(value), count);
+        incrementIndex(key(value) - keyOffset, count);
     }
 
     /**
@@ -406,19 +381,8 @@ public class Sketch {
             return;
         }
         addSummary(other.min, other.max, other.sum, other.count);
-        // Reads each bin of other before updating it, so merging a sketch into itself works too.
-        for (int w = 0; w < other.usedPages.length; w++) {
-            for (long used = other.usedPages[w]; used != 0; used &= used - 1) {
-                final int p = (w << 6) | Long.numberOfTrailingZeros(used);
-                final long[] page = other.pages[p];
-                for (int i = 0; i < pageSize; i++) {
-                    final long c = page[i];
-                    if (c != 0) {
-                        increment(keyAt(p, i), c);
-                    }
-                }
-            }
-        }
+        // Works for merging a sketch into itself too, see Bins.addAll.
+        addBins(other);
     }
 
     void addSummary(double min, double max, double sum, long count) {
@@ -435,20 +399,7 @@ public class Sketch {
 
     /** Adds n, which must be positive, to the bin for key. */
     void increment(short key, long n) {
-        final int index = key - keyOffset;
-        final int p = index >>> pageBits;
-        long[] page = pages[p];
-        if (page == null) {
-            page = new long[pageSize];
-            pages[p] = page;
-        }
-        final int i = index & (pageSize - 1);
-        final long c = page[i];
-        if (c == 0) {
-            populated++;
-            usedPages[p >>> 6] |= 1L << p;
-        }
-        page[i] = satAdd(c, n);
+        incrementIndex(indexOf(key), n);
     }
 
     private static void validateSampleRate(double sampleRate) {
@@ -459,11 +410,7 @@ public class Sketch {
 
     // a >= 0 && b >= 0
     static long satAdd(long a, long b) {
-        long r = a + b;
-        if (r < 0) {
-            r = Long.MAX_VALUE;
-        }
-        return r;
+        return Bins.satAdd(a, b);
     }
 
     // a >= 0 && b >= 0

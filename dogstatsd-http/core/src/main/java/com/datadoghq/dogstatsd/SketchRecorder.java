@@ -10,7 +10,6 @@ package com.datadoghq.dogstatsd;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Thread-safe, lock-free {@link Sketch} accumulator for one timeseries: application threads record
@@ -26,7 +25,8 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * }</pre>
  *
  * <p>Recording never blocks: it updates the observation's bin, the sum and, when needed, the
- * minimum and maximum with atomic operations. Threads only contend when they update the same bin.
+ * minimum and maximum with atomic operations. Bins are striped per thread once threads collide on
+ * one, see {@link AtomicBins}.
  *
  * <p>Bin counts are exact: every observation is counted in exactly one drain, and the count of a
  * drained sketch always matches its bins. The sum of an observation recorded while a drain is in
@@ -44,18 +44,8 @@ public final class SketchRecorder {
     private static final int sumCells = 16;
     private static final int sumCellSpacing = 16;
 
-    // Number of bin tables used once threads collide on a bin: one per CPU, up to 16.
-    private static final int binStripeCount =
-            Math.min(16, Integer.highestOneBit(Runtime.getRuntime().availableProcessors() * 2 - 1));
-
-    // Bin tables: pages of counters indexed by key, see Sketch. All threads share the first one
-    // until two of them collide on a bin; each thread then uses the stripe picked by its id.
-    private final AtomicReferenceArray<AtomicLongArray> pages =
-            new AtomicReferenceArray<>(Sketch.pageCount);
-    private final AtomicReference<AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>>>
-            binStripes =
-                    new AtomicReference<
-                            AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>>>();
+    // Bin counts, indexed like a Sketch.
+    private final AtomicBins bins = new AtomicBins(Sketch.indexCount);
     private final AtomicLong minBits = new AtomicLong(posInfBits);
     private final AtomicLong maxBits = new AtomicLong(negInfBits);
     private final AtomicLong sumBase = new AtomicLong(zeroBits);
@@ -96,7 +86,7 @@ public final class SketchRecorder {
         updateMin(value);
         updateMax(value);
         addSum(value * count);
-        increment(Sketch.key(value), count);
+        bins.increment(Sketch.indexOf(Sketch.key(value)), count);
     }
 
     /**
@@ -112,17 +102,7 @@ public final class SketchRecorder {
         updateMin(other.min);
         updateMax(other.max);
         addSum(other.sum);
-        for (int w = 0; w < other.usedPages.length; w++) {
-            for (long used = other.usedPages[w]; used != 0; used &= used - 1) {
-                final int p = (w << 6) | Long.numberOfTrailingZeros(used);
-                final long[] page = other.pages[p];
-                for (int i = 0; i < Sketch.pageSize; i++) {
-                    if (page[i] != 0) {
-                        increment(Sketch.keyAt(p, i), page[i]);
-                    }
-                }
-            }
-        }
+        bins.addAll(other);
     }
 
     /**
@@ -133,22 +113,11 @@ public final class SketchRecorder {
      */
     public void drainTo(Sketch dst) {
         dst.clear();
-        final long[] state = {0, Sketch.posInfKey, Sketch.negInfKey}; // count, lowest, highest
-        drainTable(pages, dst, state);
-        final AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>> stripes =
-                binStripes.get();
-        if (stripes != null) {
-            for (int t = 0; t < stripes.length(); t++) {
-                final AtomicReferenceArray<AtomicLongArray> table = stripes.get(t);
-                if (table != null) {
-                    drainTable(table, dst, state);
-                }
-            }
-        }
+        final int[] range = new int[2];
+        final long count = bins.drainTo(dst, range);
         double min = Double.longBitsToDouble(minBits.getAndSet(posInfBits));
         double max = Double.longBitsToDouble(maxBits.getAndSet(negInfBits));
         final double sum = drainSum();
-        final long count = state[0];
         if (count == 0) {
             // Observations whose summary is recorded but whose bin is not yet: hand their summary
             // back to the next drain, which will see their bins.
@@ -163,8 +132,8 @@ public final class SketchRecorder {
         // different drains, so the minimum and maximum may belong to observations outside these
         // bins, or be missing. Keep them only when they fall in the lowest and highest bins;
         // otherwise estimate them from the bins, within the sketch's relative accuracy.
-        final short lowest = (short) state[1];
-        final short highest = (short) state[2];
+        final short lowest = Sketch.keyOf(range[0]);
+        final short highest = Sketch.keyOf(range[1]);
         final boolean estimatedMin = Sketch.key(min) != lowest;
         final boolean estimatedMax = Sketch.key(max) != highest;
         if (estimatedMin) {
@@ -187,81 +156,15 @@ public final class SketchRecorder {
         dst.max = max;
     }
 
-    /** Moves the bins of one table into dst, updating {count, lowest key, highest key}. */
-    private static void drainTable(
-            AtomicReferenceArray<AtomicLongArray> table, Sketch dst, long[] state) {
-        for (int p = 0; p < Sketch.pageCount; p++) {
-            final AtomicLongArray page = table.get(p);
-            if (page == null) {
-                continue;
-            }
-            for (int i = 0; i < Sketch.pageSize; i++) {
-                // Read first to avoid writing, and taking ownership of, untouched cache lines.
-                if (page.get(i) == 0) {
-                    continue;
-                }
-                final long c = page.getAndSet(i, 0);
-                if (c == 0) {
-                    continue;
-                }
-                final short key = Sketch.keyAt(p, i);
-                state[1] = Math.min(state[1], key);
-                state[2] = Math.max(state[2], key);
-                dst.increment(key, c);
-                state[0] = Sketch.satAdd(state[0], c);
-            }
-        }
-    }
-
     // The steps of add(), package-private so tests can interleave them with drains.
 
     void increment(short key, long n) {
-        final int index = key - Sketch.keyOffset;
-        final int p = index >>> Sketch.pageBits;
-        final int i = index & (Sketch.pageSize - 1);
-        AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>> stripes = binStripes.get();
-        if (stripes == null) {
-            final AtomicLongArray page = page(pages, p);
-            final long c = page.get(i);
-            if (page.compareAndSet(i, c, Sketch.satAdd(c, n))) {
-                return;
-            }
-            // Another thread updated this bin at the same time: give threads their own tables.
-            stripes = useStripes();
-        }
-        final int t = (int) (Thread.currentThread().getId() & (binStripeCount - 1));
-        AtomicReferenceArray<AtomicLongArray> table = stripes.get(t);
-        if (table == null) {
-            stripes.compareAndSet(
-                    t, null, new AtomicReferenceArray<AtomicLongArray>(Sketch.pageCount));
-            table = stripes.get(t);
-        }
-        final AtomicLongArray page = page(table, p);
-        // Saturating, even for single observations: a weighted add or merge may have saturated
-        // the bin already.
-        while (true) {
-            final long c = page.get(i);
-            if (page.compareAndSet(i, c, Sketch.satAdd(c, n))) {
-                return;
-            }
-        }
+        bins.increment(Sketch.indexOf(key), n);
     }
 
-    /** Switches to per-thread bin tables, if not done yet. Package-private for tests. */
-    AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>> useStripes() {
-        binStripes.compareAndSet(
-                null,
-                new AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>>(binStripeCount));
-        return binStripes.get();
-    }
-
-    private static AtomicLongArray page(AtomicReferenceArray<AtomicLongArray> table, int p) {
-        final AtomicLongArray page = table.get(p);
-        if (page != null) {
-            return page;
-        }
-        table.compareAndSet(p, null, new AtomicLongArray(Sketch.pageSize));
-        return table.get(p);
+    /** Switches to per-thread bin tables. Package-private for tests. */
+    void useStripes() {
+        bins.useStripes();
     }
 
     void updateMin(double value) {
