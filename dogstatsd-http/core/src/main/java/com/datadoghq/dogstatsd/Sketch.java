@@ -15,9 +15,9 @@ package com.datadoghq.dogstatsd;
  *
  * <ul>
  *   <li>{@link #build} replaces the content with a batch of collected observations.
- *   <li>{@link #add} and {@link #merge} accumulate into the existing content, so applications can
- *       maintain a sketch per timeseries as observations happen instead of collecting values, and
- *       {@link #clear} it after each flush.
+ *   <li>{@link #add} accumulates into the existing content, so applications can maintain a sketch
+ *       per timeseries as observations happen instead of collecting values. At flush, {@link
+ *       #drainTo} hands its content to the flushing code and empties it.
  * </ul>
  *
  * <p>Both give the same bins for the same observations, regardless of the order they are added in.
@@ -368,21 +368,6 @@ public class Sketch extends Bins {
         }
         addSummary(value, value, value * count, count);
         incrementIndex(key(value) - keyOffset, count);
-    }
-
-    /**
-     * Adds every observation of {@code other} to this sketch, keeping its existing content. {@code
-     * other} is not modified.
-     *
-     * @param other the sketch to merge into this one.
-     */
-    public void merge(Sketch other) {
-        if (other.count == 0) {
-            return;
-        }
-        addSummary(other.min, other.max, other.sum, other.count);
-        // Works for merging a sketch into itself too, see Bins.addAll.
-        addBins(other);
     }
 
     void addSummary(double min, double max, double sum, long count) {

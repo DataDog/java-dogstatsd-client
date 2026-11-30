@@ -69,21 +69,6 @@ final class AtomicBins {
         }
     }
 
-    /** Adds every counter of other, which must have the same index range. */
-    void addAll(Bins other) {
-        for (int w = 0; w < other.usedPages.length; w++) {
-            for (long used = other.usedPages[w]; used != 0; used &= used - 1) {
-                final int p = (w << 6) | Long.numberOfTrailingZeros(used);
-                final long[] page = other.pages[p];
-                for (int i = 0; i < Bins.pageSize; i++) {
-                    if (page[i] != 0) {
-                        increment((p << Bins.pageBits) | i, page[i]);
-                    }
-                }
-            }
-        }
-    }
-
     /**
      * Moves every counter into dst, which must have the same index range, leaving them at zero.
      * Increments can continue concurrently: each one is drained exactly once.

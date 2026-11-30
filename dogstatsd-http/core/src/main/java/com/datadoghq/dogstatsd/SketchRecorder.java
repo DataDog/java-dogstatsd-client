@@ -90,22 +90,6 @@ public final class SketchRecorder {
     }
 
     /**
-     * Records every observation of {@code other}, for example a sketch a thread filled on its own.
-     * {@code other} is not modified, and must not be modified concurrently with this call.
-     *
-     * @param other the sketch to merge.
-     */
-    public void merge(Sketch other) {
-        if (other.count == 0) {
-            return;
-        }
-        updateMin(other.min);
-        updateMax(other.max);
-        addSum(other.sum);
-        bins.addAll(other);
-    }
-
-    /**
      * Moves everything recorded since the previous drain into {@code dst}, replacing what {@code
      * dst} held. Recording can continue concurrently.
      *

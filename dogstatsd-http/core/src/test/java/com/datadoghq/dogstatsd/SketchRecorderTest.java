@@ -23,9 +23,7 @@ public class SketchRecorderTest {
         final SketchRecorder r = new SketchRecorder();
         r.add(1);
         r.add(2, 3);
-        final Sketch other = new Sketch();
-        other.add(5);
-        r.merge(other);
+        r.add(5);
 
         final Sketch expected = new Sketch();
         expected.add(1);
@@ -254,14 +252,14 @@ public class SketchRecorderTest {
             }
             r.drainTo(drained);
             assertConsistent(drained);
-            total.merge(drained);
+            SketchTest.accumulate(total, drained);
             drains++;
         }
         for (Thread t : threads) {
             t.join();
         }
         r.drainTo(drained);
-        total.merge(drained);
+        SketchTest.accumulate(total, drained);
 
         final Sketch expected = new Sketch();
         for (int w = 0; w < writers; w++) {

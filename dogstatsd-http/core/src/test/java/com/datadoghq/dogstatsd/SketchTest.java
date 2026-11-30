@@ -67,6 +67,14 @@ public class SketchTest {
         assertEquals(expected.sum(), actual.sum(), sumDelta);
     }
 
+    /** Adds the content of from to into, for accumulating drained sketches in tests. */
+    static void accumulate(Sketch into, Sketch from) {
+        if (from.count() > 0) {
+            into.addSummary(from.min(), from.max(), from.sum(), from.count());
+            into.addBins(from);
+        }
+    }
+
     static void assertSameBins(Sketch expected, Sketch actual) {
         assertEquals(expected.size(), actual.size());
         final List<long[]> e = binsOf(expected);
@@ -207,43 +215,6 @@ public class SketchTest {
     }
 
     @Test
-    public void mergeMatchesBuild() {
-        final double[] values = overflowingValues();
-        final Sketch built = new Sketch();
-        built.build(values, 1);
-
-        final double[] mixed = shuffled(values, 42);
-        final Sketch a = new Sketch();
-        final Sketch b = new Sketch();
-        a.build(Arrays.copyOfRange(mixed, 0, mixed.length / 3), 1);
-        for (int i = mixed.length / 3; i < mixed.length; i++) {
-            b.add(mixed[i]);
-        }
-        s.merge(a);
-        s.merge(b);
-        assertSameSketch(built, s, sumDelta(values));
-
-        // merge leaves its argument alone
-        final Sketch a2 = new Sketch();
-        a2.build(Arrays.copyOfRange(mixed, 0, mixed.length / 3), 1);
-        assertSameSketch(a2, a);
-    }
-
-    @Test
-    public void buildOverflowingAfterMerge() {
-        // merge() leaves bin arrays sized to its result, which is not a power of two.
-        final Sketch small = new Sketch();
-        small.build(new double[] {1, 2, 3}, 1);
-        s.merge(small);
-
-        final double[] values = overflowingValues();
-        s.build(values, 1);
-        final Sketch built = new Sketch();
-        built.build(values, 1);
-        assertSameSketch(built, s);
-    }
-
-    @Test
     public void addInfinities() {
         s.add(Double.POSITIVE_INFINITY);
         s.add(Double.NEGATIVE_INFINITY);
@@ -252,10 +223,11 @@ public class SketchTest {
 
     @Test
     public void drainToMovesContentAndEmptiesSource() {
+        final Sketch expected = new Sketch();
+        expected.add(3);
+        expected.add(-4, 2);
         s.add(3);
         s.add(-4, 2);
-        final Sketch expected = new Sketch();
-        expected.merge(s);
 
         final Sketch dst = new Sketch();
         dst.add(100);
@@ -296,26 +268,6 @@ public class SketchTest {
                         s.drainTo(s);
                     }
                 });
-    }
-
-    @Test
-    public void mergeEmpty() {
-        s.add(2);
-        s.merge(new Sketch());
-        assertEquals(1, s.count());
-
-        final Sketch empty = new Sketch();
-        empty.merge(s);
-        assertSameSketch(s, empty);
-    }
-
-    @Test
-    public void mergeIntoItselfDoubles() {
-        s.build(new double[] {1, 2, 3}, 1);
-        s.merge(s);
-        final Sketch expected = new Sketch();
-        expected.build(new double[] {1, 2, 3}, 0.5);
-        assertSameSketch(expected, s);
     }
 
     @Test
