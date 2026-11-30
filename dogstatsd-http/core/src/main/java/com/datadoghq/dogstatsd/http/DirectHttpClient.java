@@ -207,7 +207,25 @@ public class DirectHttpClient {
     public void distribution(
             String name, double[] values, double sampleRate, long ts, List<String> tags) {
         sketchBuffer.build(values, sampleRate);
-        withTags(sketchesBuilder.sketch(prefixed(name)), tags).addPoint(ts, sketchBuffer).close();
+        distribution(name, sketchBuffer, ts, tags);
+    }
+
+    /**
+     * Records a distribution point from a sketch the application built, for example by adding
+     * observations to it with {@link Sketch#add} as they happen.
+     *
+     * <p>The sketch is read before this method returns, so it can be cleared and reused right
+     * after.
+     *
+     * @param name the metric name, to which the client prefix is prepended.
+     * @param sketch the sketch to send.
+     * @param ts the timestamp of the point in seconds since Unix epoch.
+     * @param tags the tags to attach to the point, see {@link DirectHttpClient} for the handling of
+     *     special values.
+     * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
+     */
+    public void distribution(String name, Sketch sketch, long ts, List<String> tags) {
+        withTags(sketchesBuilder.sketch(prefixed(name)), tags).addPoint(ts, sketch).close();
     }
 
     /**
@@ -283,7 +301,21 @@ public class DirectHttpClient {
          */
         public Batch distribution(String name, double[] values, double sampleRate, long ts) {
             sketchBuffer.build(values, sampleRate);
-            tags.applyTo(sketchesBuilder.sketch(prefixed(name))).addPoint(ts, sketchBuffer).close();
+            return distribution(name, sketchBuffer, ts);
+        }
+
+        /**
+         * Records a distribution point from a sketch, see {@link
+         * DirectHttpClient#distribution(String, Sketch, long, List)}.
+         *
+         * @param name the metric name, to which the client prefix is prepended.
+         * @param sketch the sketch to send.
+         * @param ts the timestamp of the point in seconds since Unix epoch.
+         * @return this batch.
+         * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
+         */
+        public Batch distribution(String name, Sketch sketch, long ts) {
+            tags.applyTo(sketchesBuilder.sketch(prefixed(name))).addPoint(ts, sketch).close();
             return this;
         }
     }
