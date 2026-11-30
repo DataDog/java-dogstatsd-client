@@ -121,6 +121,70 @@ public class DirectHttpClientTest {
     }
 
     @Test
+    public void batchMatchesPerMetricCalls() {
+        List<String> tags = Arrays.asList("a:b,c:d", "host:h1", "dd.internal.card:high");
+        double[] values = new double[] {1, 2, 2};
+
+        TestForwarder expected = new TestForwarder();
+        DirectHttpClient c1 = DirectHttpClient.builder(expected).prefix("pfx").build();
+        c1.gauge("g", 1.5, 100, tags);
+        c1.count("c", 20, 100, tags);
+        c1.distribution("d", values, 1, 100, tags);
+        c1.gauge("other", 1, 100, Collections.singletonList("z:y"));
+        c1.flush();
+
+        TestForwarder actual = new TestForwarder();
+        DirectHttpClient c2 = DirectHttpClient.builder(actual).prefix("pfx").build();
+        c2.batch(tags).gauge("g", 1.5, 100).count("c", 20, 100).distribution("d", values, 1, 100);
+        c2.batch(Collections.singletonList("z:y")).gauge("other", 1, 100);
+        c2.flush();
+
+        assertEquals(expected.uris, actual.uris);
+        for (int i = 0; i < expected.payloads.size(); i++) {
+            assertArrayEquals("payload " + i, expected.payloads.get(i), actual.payloads.get(i));
+        }
+    }
+
+    @Test
+    public void batchWithoutTags() {
+        TestForwarder expected = new TestForwarder();
+        DirectHttpClient c1 = DirectHttpClient.builder(expected).build();
+        c1.gauge("g", 1, 100, null);
+        c1.flush();
+
+        TestForwarder actual = new TestForwarder();
+        DirectHttpClient c2 = DirectHttpClient.builder(actual).build();
+        c2.batch(null).gauge("g", 1, 100);
+        c2.flush();
+
+        assertArrayEquals(expected.payloads.get(0), actual.payloads.get(0));
+    }
+
+    @Test
+    public void batchCopiesTagsAndSurvivesFlush() {
+        TestForwarder expected = new TestForwarder();
+        DirectHttpClient c1 = DirectHttpClient.builder(expected).build();
+        c1.gauge("g", 1, 100, Collections.singletonList("a:b"));
+        c1.flush();
+        c1.gauge("g", 2, 110, Collections.singletonList("a:b"));
+        c1.flush();
+
+        TestForwarder actual = new TestForwarder();
+        DirectHttpClient c2 = DirectHttpClient.builder(actual).build();
+        List<String> tags = new ArrayList<>(Collections.singletonList("a:b"));
+        DirectHttpClient.Batch batch = c2.batch(tags);
+        tags.set(0, "changed:tag");
+        batch.gauge("g", 1, 100);
+        c2.flush();
+        batch.gauge("g", 2, 110);
+        c2.flush();
+
+        assertEquals(2, actual.payloads.size());
+        assertArrayEquals(expected.payloads.get(0), actual.payloads.get(0));
+        assertArrayEquals(expected.payloads.get(1), actual.payloads.get(1));
+    }
+
+    @Test
     public void noHostTagLeavesResourcesUnset() {
         TestForwarder fwd = new TestForwarder();
         DirectHttpClient client = DirectHttpClient.builder(fwd).build();
