@@ -9,6 +9,7 @@ package com.datadoghq.dogstatsd.http;
 
 import com.datadoghq.dogstatsd.Sketch;
 import com.datadoghq.dogstatsd.http.serializer.DirectPayloadBuilder;
+import com.datadoghq.dogstatsd.http.serializer.DirectScalar;
 import com.datadoghq.dogstatsd.http.serializer.Metric;
 import com.datadoghq.dogstatsd.http.serializer.PayloadConsumer;
 import com.datadoghq.dogstatsd.http.serializer.TagsCardinality;
@@ -170,7 +171,7 @@ public class DirectHttpClient {
      * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
      */
     public void gauge(String name, double value, long ts, List<String> tags) {
-        gauge(name, value, ts, resolve(tags));
+        gaugePoint(withTags(seriesBuilder.gauge(prefixed(name)), tags), value, ts);
     }
 
     /**
@@ -187,7 +188,7 @@ public class DirectHttpClient {
      * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
      */
     public void count(String name, double value, long ts, List<String> tags) {
-        count(name, value, ts, resolve(tags));
+        countPoint(withTags(seriesBuilder.rate(prefixed(name)), tags), value, ts);
     }
 
     /**
@@ -205,7 +206,8 @@ public class DirectHttpClient {
      */
     public void distribution(
             String name, double[] values, double sampleRate, long ts, List<String> tags) {
-        distribution(name, values, sampleRate, ts, resolve(tags));
+        sketchBuffer.build(values, sampleRate);
+        withTags(sketchesBuilder.sketch(prefixed(name)), tags).addPoint(ts, sketchBuffer).close();
     }
 
     /**
@@ -248,7 +250,7 @@ public class DirectHttpClient {
          * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
          */
         public Batch gauge(String name, double value, long ts) {
-            DirectHttpClient.this.gauge(name, value, ts, tags);
+            gaugePoint(tags.applyTo(seriesBuilder.gauge(prefixed(name))), value, ts);
             return this;
         }
 
@@ -262,7 +264,7 @@ public class DirectHttpClient {
          * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
          */
         public Batch count(String name, double value, long ts) {
-            DirectHttpClient.this.count(name, value, ts, tags);
+            countPoint(tags.applyTo(seriesBuilder.rate(prefixed(name))), value, ts);
             return this;
         }
 
@@ -280,29 +282,29 @@ public class DirectHttpClient {
          * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
          */
         public Batch distribution(String name, double[] values, double sampleRate, long ts) {
-            DirectHttpClient.this.distribution(name, values, sampleRate, ts, tags);
+            sketchBuffer.build(values, sampleRate);
+            tags.applyTo(sketchesBuilder.sketch(prefixed(name))).addPoint(ts, sketchBuffer).close();
             return this;
         }
     }
 
-    private void gauge(String name, double value, long ts, ResolvedTags tags) {
-        tags.applyTo(seriesBuilder.gauge(prefixed(name)))
-                .setInterval(defaultInterval)
-                .addPoint(ts, value)
-                .close();
+    private static void gaugePoint(DirectScalar metric, double value, long ts) {
+        metric.setInterval(defaultInterval).addPoint(ts, value).close();
     }
 
-    private void count(String name, double value, long ts, ResolvedTags tags) {
-        tags.applyTo(seriesBuilder.rate(prefixed(name)))
-                .setInterval(defaultInterval)
-                .addPoint(ts, value / defaultInterval)
-                .close();
+    private static void countPoint(DirectScalar metric, double value, long ts) {
+        metric.setInterval(defaultInterval).addPoint(ts, value / defaultInterval).close();
     }
 
-    private void distribution(
-            String name, double[] values, double sampleRate, long ts, ResolvedTags tags) {
-        sketchBuffer.build(values, sampleRate);
-        tags.applyTo(sketchesBuilder.sketch(prefixed(name))).addPoint(ts, sketchBuffer).close();
+    /**
+     * Applies the tags to the metric, see {@link #resolve}. Used for single metrics: unlike {@link
+     * #resolve}, it does not allocate.
+     */
+    private <T extends Metric<T>> T withTags(final T metric, final List<String> tags) {
+        final List<String> t = splitTags ? splitOnComma(tags) : tags;
+        return metric.setTags(withoutHostTags(t))
+                .setResources(hostResource(hostTag(t)))
+                .setTagsCardinality(cardinality(cardinalityTag(t)));
     }
 
     private String prefixed(final String name) {
