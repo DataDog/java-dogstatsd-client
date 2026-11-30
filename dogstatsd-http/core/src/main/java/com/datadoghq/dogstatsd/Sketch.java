@@ -10,13 +10,26 @@ package com.datadoghq.dogstatsd;
 import java.util.Arrays;
 
 /**
- * Reusable DDSketch builder. Consumes a batch of observations and populates sum, min, max, count
- * and distribution bins accordingly.
+ * Reusable DDSketch builder. Populates sum, min, max, count and distribution bins from
+ * observations.
+ *
+ * <p>A sketch can be filled in two ways:
+ *
+ * <ul>
+ *   <li>{@link #build} replaces the content with a batch of collected observations.
+ *   <li>{@link #add} and {@link #merge} accumulate into the existing content, so applications can
+ *       maintain a sketch per timeseries as observations happen instead of collecting values, and
+ *       {@link #clear} it after each flush.
+ * </ul>
+ *
+ * <p>Both give the same bins for the same observations, regardless of the order they are added in.
  *
  * <p>This implementation maintains at most 4096 bins with 64-bit counters.
  *
  * <p>Prioritizes accuracy of higher key bins (higher percentiles) over lower ones when the number
  * of bins exceeds the limit.
+ *
+ * <p>Not thread safe.
  */
 public class Sketch {
     static final double gamma = 130.0 / 128;
@@ -91,23 +104,21 @@ public class Sketch {
     }
 
     /**
-     * @return the minimum observation in the most recent batch, or {@code 0} if the batch was
-     *     empty.
+     * @return the minimum observation in the sketch, or {@code 0} if the sketch is empty.
      */
     public double min() {
         return min;
     }
 
     /**
-     * @return the maximum observation in the most recent batch, or {@code 0} if the batch was
-     *     empty.
+     * @return the maximum observation in the sketch, or {@code 0} if the sketch is empty.
      */
     public double max() {
         return max;
     }
 
     /**
-     * @return the sum of observations in the most recent batch.
+     * @return the sum of observations in the sketch.
      */
     public double sum() {
         return sum;
@@ -164,6 +175,184 @@ public class Sketch {
         ensureCapacity(observations.length);
         System.arraycopy(observations, 0, values, 0, observations.length);
         buildInner(observations.length, sampleRate);
+    }
+
+    /** Removes every observation from the sketch, so it can be reused for the next interval. */
+    public void clear() {
+        reset();
+    }
+
+    /**
+     * Adds one observation to the sketch, keeping its existing content.
+     *
+     * @param value the observation.
+     * @throws IllegalArgumentException if {@code value} is {@code NaN}.
+     */
+    public void add(double value) {
+        add(value, 1);
+    }
+
+    /**
+     * Adds {@code count} occurrences of an observation to the sketch, keeping its existing content.
+     *
+     * <p>This can be used to weight sampled observations by the inverse of their sample rate, or to
+     * import a histogram from another library, adding each of its buckets as a representative value
+     * and the bucket count.
+     *
+     * @param value the observation.
+     * @param count the number of times {@code value} was observed. Nothing is added if it is zero.
+     *     The sketch count and bin counts saturate at {@link Long#MAX_VALUE} on overflow.
+     * @throws IllegalArgumentException if {@code value} is {@code NaN} or {@code count} is
+     *     negative.
+     */
+    public void add(double value, long count) {
+        if (Double.isNaN(value)) {
+            throw new IllegalArgumentException("value is NaN");
+        }
+        if (count < 0) {
+            throw new IllegalArgumentException("count is negative");
+        }
+        if (count == 0) {
+            return;
+        }
+        addSummary(value, value, value * count, count);
+        insert(key(value), count);
+    }
+
+    /**
+     * Adds every observation of {@code other} to this sketch, keeping its existing content. {@code
+     * other} is not modified.
+     *
+     * @param other the sketch to merge into this one.
+     */
+    public void merge(Sketch other) {
+        if (other.count == 0) {
+            return;
+        }
+
+        // Snapshot the other bins first, which also makes merging a sketch into itself safe.
+        final int otherSize = other.size;
+        final short[] otherKeys = new short[otherSize];
+        final long[] otherCounts = new long[otherSize];
+        other.bins(
+                new BinConsumer() {
+                    int i;
+
+                    @Override
+                    public void consumeBin(short key, long count) {
+                        otherKeys[i] = key;
+                        otherCounts[i] = count;
+                        i++;
+                    }
+                });
+        addSummary(other.min, other.max, other.sum, other.count);
+
+        unwrap();
+        final short[] keys = new short[size + otherSize];
+        final long[] counts = new long[size + otherSize];
+        int n = 0;
+        int i = 0;
+        int j = 0;
+        while (i < size || j < otherSize) {
+            if (j == otherSize || (i < size && binKeys[i] < otherKeys[j])) {
+                keys[n] = binKeys[i];
+                counts[n++] = binCounts[i++];
+            } else if (i == size || otherKeys[j] < binKeys[i]) {
+                keys[n] = otherKeys[j];
+                counts[n++] = otherCounts[j++];
+            } else {
+                keys[n] = binKeys[i];
+                counts[n++] = satAdd(binCounts[i++], otherCounts[j++]);
+            }
+        }
+
+        // Fold the lowest bins into the lowest remaining one, as build() and insert() do.
+        int start = 0;
+        if (n > binLimit) {
+            start = n - binLimit;
+            for (int k = 0; k < start; k++) {
+                counts[start] = satAdd(counts[start], counts[k]);
+            }
+        }
+        size = n - start;
+        binKeys = Arrays.copyOfRange(keys, start, n);
+        binCounts = Arrays.copyOfRange(counts, start, n);
+    }
+
+    private void addSummary(double min, double max, double sum, long count) {
+        if (this.count == 0) {
+            this.min = min;
+            this.max = max;
+        } else {
+            this.min = Math.min(this.min, min);
+            this.max = Math.max(this.max, max);
+        }
+        this.sum += sum;
+        this.count = satAdd(this.count, count);
+    }
+
+    /**
+     * Adds count to the bin for key, keeping bins sorted. When the bin limit is reached, the lowest
+     * bins are folded into the lowest remaining one, which gives the same result as {@link
+     * #buildInner} for the same set of keys.
+     */
+    private void insert(short key, long count) {
+        unwrap();
+        final int found = Arrays.binarySearch(binKeys, 0, size, key);
+        if (found >= 0) {
+            binCounts[found] = satAdd(binCounts[found], count);
+            return;
+        }
+        final int pos = -found - 1;
+
+        if (size < binLimit) {
+            if (size == binKeys.length) {
+                final int cap = Math.min(binLimit, Math.max(4, size * 2));
+                binKeys = Arrays.copyOf(binKeys, cap);
+                binCounts = Arrays.copyOf(binCounts, cap);
+            }
+            System.arraycopy(binKeys, pos, binKeys, pos + 1, size - pos);
+            System.arraycopy(binCounts, pos, binCounts, pos + 1, size - pos);
+            binKeys[pos] = key;
+            binCounts[pos] = count;
+            size++;
+            return;
+        }
+
+        if (pos == 0) {
+            // Below every bin: fold into the lowest one.
+            binCounts[0] = satAdd(binCounts[0], count);
+            return;
+        }
+        if (pos == 1) {
+            // The new bin becomes the lowest: it takes over the lowest bin's count.
+            binKeys[0] = key;
+            binCounts[0] = satAdd(binCounts[0], count);
+            return;
+        }
+        // Fold the lowest bin into the next one, then make room for the new bin below pos.
+        binCounts[1] = satAdd(binCounts[1], binCounts[0]);
+        System.arraycopy(binKeys, 1, binKeys, 0, pos - 1);
+        System.arraycopy(binCounts, 1, binCounts, 0, pos - 1);
+        binKeys[pos - 1] = key;
+        binCounts[pos - 1] = count;
+    }
+
+    /** Rotates the ring buffer left by build() so that bins start at index 0. */
+    private void unwrap() {
+        if (head == 0) {
+            return;
+        }
+        final short[] keys = new short[binKeys.length];
+        final long[] counts = new long[binCounts.length];
+        final int tail = binKeys.length - head;
+        System.arraycopy(binKeys, head, keys, 0, tail);
+        System.arraycopy(binKeys, 0, keys, tail, head);
+        System.arraycopy(binCounts, head, counts, 0, tail);
+        System.arraycopy(binCounts, 0, counts, tail, head);
+        binKeys = keys;
+        binCounts = counts;
+        head = 0;
     }
 
     private static void validateSampleRate(double sampleRate) {
