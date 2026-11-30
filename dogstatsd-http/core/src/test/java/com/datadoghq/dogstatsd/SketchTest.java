@@ -330,6 +330,47 @@ public class SketchTest {
     }
 
     @Test
+    public void keyMatchesExactKey() {
+        final Random rnd = new Random(1);
+        for (int n = 0; n < 5_000_000; n++) {
+            // Uniform over exponents, from below minValue to above the largest key.
+            final double v =
+                    Math.exp((rnd.nextDouble() * 2 - 1) * 750) * (rnd.nextBoolean() ? 1 : -1);
+            assertEquals("value " + v, Sketch.exactKey(v), key(v));
+        }
+        for (int k = 1; k < Sketch.posInfKey; k++) {
+            // Values right around every rounding boundary, where the estimate is least precise.
+            final double boundary = Math.exp((k - 0.5 - Sketch.bias) * Sketch.logGamma);
+            double v = boundary;
+            for (int ulp = 0; ulp < 4; ulp++) {
+                assertEquals("value " + v, Sketch.exactKey(v), key(v));
+                assertEquals("value " + -v, Sketch.exactKey(-v), key(-v));
+                v = Math.nextUp(v);
+            }
+            v = boundary;
+            for (int ulp = 0; ulp < 4; ulp++) {
+                v = Math.nextAfter(v, Double.NEGATIVE_INFINITY);
+                assertEquals("value " + v, Sketch.exactKey(v), key(v));
+            }
+        }
+        for (double v :
+                new double[] {
+                    0,
+                    -0.0,
+                    1e-9,
+                    Double.MIN_VALUE,
+                    Double.MIN_NORMAL,
+                    1,
+                    2,
+                    Double.MAX_VALUE,
+                    Double.POSITIVE_INFINITY,
+                    Double.NEGATIVE_INFINITY
+                }) {
+            assertEquals("value " + v, Sketch.exactKey(v), key(v));
+        }
+    }
+
+    @Test
     public void valueIsTheInverseOfKey() {
         for (double v : new double[] {0, 1e-9, 0.5, 1, 3.7, 1234.5, 1e30, -2, -1e12}) {
             assertEquals(key(v), key(Sketch.value(key(v))));

@@ -55,9 +55,10 @@ public class Sketch {
     double sum;
     long count;
 
-    static short key(double value) {
+    /** Reference key computation, the same as the agent's. See {@link #key}. */
+    static short exactKey(double value) {
         if (value < 0) {
-            return (short) -key(-value);
+            return (short) -exactKey(-value);
         }
 
         if (value < minValue) {
@@ -70,6 +71,72 @@ public class Sketch {
             return posInfKey;
         }
         return (short) key;
+    }
+
+    // key(): log(v) / logGamma + bias for v = 2^e * m, m in [1, 2), is the sum of
+    //   exponentKey[e]: e * log(2) / logGamma + bias,
+    //   keyC[i]:        log(c) / logGamma, with c the mantissa truncated to its top tableBits bits,
+    //   log1p((m - c) / c) / logGamma, with (m - c) / c < 2^-tableBits so a short series converges.
+    static final int tableBits = 8;
+    static final long fractionMask = (1L << 52) - 1;
+    static final long tableMask = fractionMask & ~((1L << (52 - tableBits)) - 1);
+    static final long oneBits = Double.doubleToRawLongBits(1.0);
+    static final double[] exponentKey = new double[2048];
+    static final double[] keyC = new double[1 << tableBits];
+    static final double[] invC = new double[1 << tableBits];
+    static final double invLogGamma = 1 / logGamma;
+    static final double roundingMagic = 0x1.8p52;
+    // Bound on |key() estimate - exactKey() estimate|, in key units, with a wide margin: the
+    // estimate errs by under 4e-9 keys, mostly from truncating the log1p series.
+    static final double keyMargin = 1e-7;
+
+    static {
+        for (int e = 0; e < exponentKey.length; e++) {
+            exponentKey[e] = (e - 1023) * (Math.log(2) / logGamma) + bias;
+        }
+        for (int i = 0; i < keyC.length; i++) {
+            final double c = 1 + (double) i / keyC.length;
+            keyC[i] = Math.log(c) / logGamma;
+            invC[i] = 1 / c;
+        }
+    }
+
+    /**
+     * Returns the bin key of a value. Same as {@link #exactKey} without calling {@link Math#log},
+     * which costs several times more, except near rounding boundaries where it falls back to it, so
+     * the result is always identical.
+     */
+    static short key(double value) {
+        if (value < 0) {
+            return (short) -key(-value);
+        }
+        if (value < minValue) {
+            return 0;
+        }
+        if (value > Double.MAX_VALUE) {
+            return posInfKey;
+        }
+        // value is a finite normal double here. No int to double conversion, division or rounding
+        // call below: they are slow on some platforms.
+        final long bits = Double.doubleToRawLongBits(value);
+        final long fraction = bits & fractionMask;
+        final int i = (int) (fraction >>> (52 - tableBits));
+        final double m = Double.longBitsToDouble(fraction | oneBits);
+        final double c = Double.longBitsToDouble((fraction & tableMask) | oneBits);
+        final double t = (m - c) * invC[i];
+        // log1p(t) for 0 <= t < 2^-8, to 3 terms: the next one, t^4/4 < 6e-11, is under 4e-9 keys.
+        final double log1p = t * (1 - t * (0.5 - t * (1.0 / 3)));
+        // The key before rounding, bias included, and rounded to the nearest integer by adding and
+        // subtracting 1.5 * 2^52. Estimates that close to a half fall back to exactKey.
+        final double estimate = exponentKey[(int) (bits >>> 52)] + keyC[i] + log1p * invLogGamma;
+        final double rounded = (estimate + roundingMagic) - roundingMagic;
+        if (Math.abs(estimate - rounded) > 0.5 - keyMargin) {
+            return exactKey(value);
+        }
+        if (rounded > posInfKey) {
+            return posInfKey;
+        }
+        return (short) rounded;
     }
 
     /**
