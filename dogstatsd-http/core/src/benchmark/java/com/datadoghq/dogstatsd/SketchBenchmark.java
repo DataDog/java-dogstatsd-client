@@ -36,8 +36,6 @@ import org.openjdk.jmh.annotations.Warmup;
  *       accuracy.
  *   <li>{@code accumulate}: the application adds every value to a sketch as it happens with {@link
  *       Sketch#add}, and clears it after flush. Memory stays bounded by the number of bins.
- *   <li>{@code mergeThreadSketches}: the flush-time cost of merging per-thread sketches, each
- *       holding a share of the observations.
  * </ul>
  *
  * <p>Values follow a log-normal distribution, typical of latencies. Use {@code -prof gc} to compare
@@ -53,14 +51,11 @@ public class SketchBenchmark {
     @Param({"10", "1000", "100000"})
     int observations;
 
-    static final int threads = 4;
-
     double[] values;
 
     // Application-side state that lives across intervals.
     double[] buffer = new double[16];
     final Sketch sketch = new Sketch();
-    final Sketch[] threadSketches = new Sketch[threads];
 
     @Setup(Level.Trial)
     public void setup() {
@@ -68,12 +63,6 @@ public class SketchBenchmark {
         values = new double[observations];
         for (int i = 0; i < observations; i++) {
             values[i] = Math.exp(3 + 1.5 * rnd.nextGaussian());
-        }
-        for (int t = 0; t < threads; t++) {
-            threadSketches[t] = new Sketch();
-            for (int i = t; i < observations; i += threads) {
-                threadSketches[t].add(values[i]);
-            }
         }
     }
 
@@ -110,15 +99,6 @@ public class SketchBenchmark {
         sketch.clear();
         for (int i = 0; i < values.length; i++) {
             sketch.add(values[i]);
-        }
-        return sketch;
-    }
-
-    @Benchmark
-    public Sketch mergeThreadSketches() {
-        sketch.clear();
-        for (int t = 0; t < threads; t++) {
-            sketch.merge(threadSketches[t]);
         }
         return sketch;
     }

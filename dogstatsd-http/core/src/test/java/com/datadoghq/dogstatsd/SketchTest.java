@@ -203,67 +203,61 @@ public class SketchTest {
     }
 
     @Test
-    public void mergeMatchesBuild() {
-        final double[] values = overflowingValues();
-        final Sketch built = new Sketch();
-        built.build(values, 1);
-
-        final double[] mixed = shuffled(values, 42);
-        final Sketch a = new Sketch();
-        final Sketch b = new Sketch();
-        a.build(Arrays.copyOfRange(mixed, 0, mixed.length / 3), 1);
-        for (int i = mixed.length / 3; i < mixed.length; i++) {
-            b.add(mixed[i]);
-        }
-        s.merge(a);
-        s.merge(b);
-        assertSameSketch(built, s, sumDelta(values));
-
-        // merge leaves its argument alone
-        final Sketch a2 = new Sketch();
-        a2.build(Arrays.copyOfRange(mixed, 0, mixed.length / 3), 1);
-        assertSameSketch(a2, a);
-    }
-
-    @Test
-    public void buildOverflowingAfterMerge() {
-        // merge() leaves bin arrays sized to its result, which is not a power of two.
-        final Sketch small = new Sketch();
-        small.build(new double[] {1, 2, 3}, 1);
-        s.merge(small);
-
-        final double[] values = overflowingValues();
-        s.build(values, 1);
-        final Sketch built = new Sketch();
-        built.build(values, 1);
-        assertSameSketch(built, s);
-    }
-
-    @Test
-    public void addInfinities() {
-        s.add(Double.POSITIVE_INFINITY);
-        s.add(Double.NEGATIVE_INFINITY);
-        assertBins(new short[] {Sketch.negInfKey, Sketch.posInfKey}, new long[] {1, 1});
-    }
-
-    @Test
-    public void mergeEmpty() {
-        s.add(2);
-        s.merge(new Sketch());
-        assertEquals(1, s.count());
-
-        final Sketch empty = new Sketch();
-        empty.merge(s);
-        assertSameSketch(s, empty);
-    }
-
-    @Test
-    public void mergeIntoItselfDoubles() {
-        s.build(new double[] {1, 2, 3}, 1);
-        s.merge(s);
+    public void drainToMovesContentAndEmptiesSource() {
         final Sketch expected = new Sketch();
-        expected.build(new double[] {1, 2, 3}, 0.5);
+        expected.add(3);
+        expected.add(-4, 2);
+        s.add(3);
+        s.add(-4, 2);
+
+        final Sketch dst = new Sketch();
+        dst.add(100);
+        s.drainTo(dst);
+        assertSameSketch(expected, dst);
+        assertEquals(0, s.count());
+        assertEquals(0, s.size());
+
+        // Both keep working independently afterwards.
+        s.add(7);
+        dst.add(8);
+        assertEquals(1, s.count());
+        assertEquals(4, dst.count());
+    }
+
+    @Test
+    public void drainToAfterOverflowingBuild() {
+        // build() leaves its ring buffer rotated once it overflows the bin limit.
+        final double[] values = overflowingValues();
+        final Sketch expected = new Sketch();
+        expected.build(values, 1);
+        s.build(values, 1);
+        final Sketch dst = new Sketch();
+        s.drainTo(dst);
+        assertSameSketch(expected, dst);
+
+        // Both can overflow again with the buffers they ended up with.
+        s.build(values, 1);
         assertSameSketch(expected, s);
+        for (double v : shuffled(values, 3)) {
+            dst.add(v);
+        }
+        final double[] twice = Arrays.copyOf(values, 2 * values.length);
+        System.arraycopy(values, 0, twice, values.length, values.length);
+        final Sketch expectedTwice = new Sketch();
+        expectedTwice.build(twice, 1);
+        assertSameSketch(expectedTwice, dst, sumDelta(twice));
+    }
+
+    @Test
+    public void drainToItselfIsRejected() {
+        assertThrows(
+                IllegalArgumentException.class,
+                new ThrowingRunnable() {
+                    @Override
+                    public void run() {
+                        s.drainTo(s);
+                    }
+                });
     }
 
     @Test

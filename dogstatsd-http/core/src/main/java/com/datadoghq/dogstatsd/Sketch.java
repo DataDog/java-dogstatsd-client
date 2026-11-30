@@ -17,9 +17,9 @@ import java.util.Arrays;
  *
  * <ul>
  *   <li>{@link #build} replaces the content with a batch of collected observations.
- *   <li>{@link #add} and {@link #merge} accumulate into the existing content, so applications can
- *       maintain a sketch per timeseries as observations happen instead of collecting values, and
- *       {@link #clear} it after each flush.
+ *   <li>{@link #add} accumulates into the existing content, so applications can maintain a sketch
+ *       per timeseries as observations happen instead of collecting values. At flush, {@link
+ *       #drainTo} hands its content to the flushing code and empties it.
  * </ul>
  *
  * <p>Both give the same bins for the same observations, regardless of the order they are added in.
@@ -184,6 +184,37 @@ public class Sketch {
     }
 
     /**
+     * Moves the content of this sketch into {@code dst}, replacing what {@code dst} held, and
+     * leaves this sketch empty.
+     *
+     * <p>This swaps internal buffers, so it takes constant time and does not allocate: draining
+     * into the same {@code dst} every interval reuses its buffers. With a lock held for {@link
+     * #add} and for this call, a flushing thread can take a consistent snapshot of a sketch that
+     * other threads record into, and encode it after releasing the lock.
+     *
+     * @param dst the sketch receiving the content.
+     * @throws IllegalArgumentException if {@code dst} is this sketch.
+     */
+    public void drainTo(Sketch dst) {
+        if (dst == this) {
+            throw new IllegalArgumentException("cannot drain a sketch into itself");
+        }
+        final short[] keys = dst.binKeys;
+        final long[] counts = dst.binCounts;
+        dst.binKeys = binKeys;
+        dst.binCounts = binCounts;
+        dst.size = size;
+        dst.head = head;
+        dst.min = min;
+        dst.max = max;
+        dst.sum = sum;
+        dst.count = count;
+        binKeys = keys;
+        binCounts = counts;
+        reset();
+    }
+
+    /**
      * Adds one observation to the sketch, keeping its existing content.
      *
      * @param value the observation.
@@ -218,66 +249,6 @@ public class Sketch {
         }
         addSummary(value, value, value * count, count);
         insert(key(value), count);
-    }
-
-    /**
-     * Adds every observation of {@code other} to this sketch, keeping its existing content. {@code
-     * other} is not modified.
-     *
-     * @param other the sketch to merge into this one.
-     */
-    public void merge(Sketch other) {
-        if (other.count == 0) {
-            return;
-        }
-
-        // Snapshot the other bins first, which also makes merging a sketch into itself safe.
-        final int otherSize = other.size;
-        final short[] otherKeys = new short[otherSize];
-        final long[] otherCounts = new long[otherSize];
-        other.bins(
-                new BinConsumer() {
-                    int i;
-
-                    @Override
-                    public void consumeBin(short key, long count) {
-                        otherKeys[i] = key;
-                        otherCounts[i] = count;
-                        i++;
-                    }
-                });
-        addSummary(other.min, other.max, other.sum, other.count);
-
-        unwrap();
-        final short[] keys = new short[size + otherSize];
-        final long[] counts = new long[size + otherSize];
-        int n = 0;
-        int i = 0;
-        int j = 0;
-        while (i < size || j < otherSize) {
-            if (j == otherSize || (i < size && binKeys[i] < otherKeys[j])) {
-                keys[n] = binKeys[i];
-                counts[n++] = binCounts[i++];
-            } else if (i == size || otherKeys[j] < binKeys[i]) {
-                keys[n] = otherKeys[j];
-                counts[n++] = otherCounts[j++];
-            } else {
-                keys[n] = binKeys[i];
-                counts[n++] = satAdd(binCounts[i++], otherCounts[j++]);
-            }
-        }
-
-        // Fold the lowest bins into the lowest remaining one, as build() and insert() do.
-        int start = 0;
-        if (n > binLimit) {
-            start = n - binLimit;
-            for (int k = 0; k < start; k++) {
-                counts[start] = satAdd(counts[start], counts[k]);
-            }
-        }
-        size = n - start;
-        binKeys = Arrays.copyOfRange(keys, start, n);
-        binCounts = Arrays.copyOfRange(counts, start, n);
     }
 
     private void addSummary(double min, double max, double sum, long count) {
@@ -422,9 +393,7 @@ public class Sketch {
         }
 
         if (size == binKeys.length) {
-            // The ring buffer below wraps at binLimit, so the arrays must not grow past it. They
-            // can
-            // have any size up to it after merge().
+            // The ring buffer below wraps at binLimit, so the arrays must not grow past it.
             int cap = Math.min(binLimit, Math.max(4, size * 2));
             binKeys = Arrays.copyOf(binKeys, cap);
             binCounts = Arrays.copyOf(binCounts, cap);
