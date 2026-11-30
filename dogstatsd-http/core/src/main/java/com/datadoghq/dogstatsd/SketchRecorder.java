@@ -38,12 +38,22 @@ public final class SketchRecorder {
     private static final long zeroBits = Double.doubleToRawLongBits(0.0);
 
     // Number of sum cells used once threads contend on the sum, and the spacing between them so
-    // that each sits on its own cache line.
+    // that each sits on its own 128-byte cache line (Apple silicon; adjacent line pairs on x86).
     private static final int sumCells = 16;
-    private static final int sumCellSpacing = 8;
+    private static final int sumCellSpacing = 16;
 
+    // Number of bin tables used once threads collide on a bin: one per CPU, up to 16.
+    private static final int binStripeCount =
+            Math.min(16, Integer.highestOneBit(Runtime.getRuntime().availableProcessors() * 2 - 1));
+
+    // Bin tables: pages of counters indexed by key, see Sketch. All threads share the first one
+    // until two of them collide on a bin; each thread then uses the stripe picked by its id.
     private final AtomicReferenceArray<AtomicLongArray> pages =
             new AtomicReferenceArray<>(Sketch.pageCount);
+    private final AtomicReference<AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>>>
+            binStripes =
+                    new AtomicReference<
+                            AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>>>();
     private final AtomicLong minBits = new AtomicLong(posInfBits);
     private final AtomicLong maxBits = new AtomicLong(negInfBits);
     private final AtomicLong sumBase = new AtomicLong(zeroBits);
@@ -121,44 +131,32 @@ public final class SketchRecorder {
      */
     public void drainTo(Sketch dst) {
         dst.clear();
-        long count = 0;
-        short lowest = 0;
-        short highest = 0;
-        for (int p = 0; p < Sketch.pageCount; p++) {
-            final AtomicLongArray page = pages.get(p);
-            if (page == null) {
-                continue;
-            }
-            for (int i = 0; i < Sketch.pageSize; i++) {
-                // Read first to avoid writing, and taking ownership of, untouched cache lines.
-                if (page.get(i) != 0) {
-                    final long c = page.getAndSet(i, 0);
-                    if (c == 0) {
-                        continue;
-                    }
-                    final short key = Sketch.keyAt(p, i);
-                    if (count == 0) {
-                        lowest = key;
-                    }
-                    highest = key;
-                    dst.increment(key, c);
-                    count = Sketch.satAdd(count, c);
+        final long[] state = {0, Sketch.posInfKey, Sketch.negInfKey}; // count, lowest, highest
+        drainTable(pages, dst, state);
+        final AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>> stripes =
+                binStripes.get();
+        if (stripes != null) {
+            for (int t = 0; t < stripes.length(); t++) {
+                final AtomicReferenceArray<AtomicLongArray> table = stripes.get(t);
+                if (table != null) {
+                    drainTable(table, dst, state);
                 }
             }
         }
         double min = Double.longBitsToDouble(minBits.getAndSet(posInfBits));
         double max = Double.longBitsToDouble(maxBits.getAndSet(negInfBits));
         final double sum = drainSum();
+        final long count = state[0];
         if (count == 0) {
             return;
         }
         // An earlier drain may have taken the minimum or maximum of observations whose bins land
         // here: estimate them from the bins.
         if (min == Double.POSITIVE_INFINITY) {
-            min = Sketch.value(lowest);
+            min = Sketch.value((short) state[1]);
         }
         if (max == Double.NEGATIVE_INFINITY) {
-            max = Sketch.value(highest);
+            max = Sketch.value((short) state[2]);
         }
         dst.count = count;
         dst.sum = sum;
@@ -166,15 +164,54 @@ public final class SketchRecorder {
         dst.max = max;
     }
 
+    /** Moves the bins of one table into dst, updating {count, lowest key, highest key}. */
+    private static void drainTable(
+            AtomicReferenceArray<AtomicLongArray> table, Sketch dst, long[] state) {
+        for (int p = 0; p < Sketch.pageCount; p++) {
+            final AtomicLongArray page = table.get(p);
+            if (page == null) {
+                continue;
+            }
+            for (int i = 0; i < Sketch.pageSize; i++) {
+                // Read first to avoid writing, and taking ownership of, untouched cache lines.
+                if (page.get(i) == 0) {
+                    continue;
+                }
+                final long c = page.getAndSet(i, 0);
+                if (c == 0) {
+                    continue;
+                }
+                final short key = Sketch.keyAt(p, i);
+                state[1] = Math.min(state[1], key);
+                state[2] = Math.max(state[2], key);
+                dst.increment(key, c);
+                state[0] = Sketch.satAdd(state[0], c);
+            }
+        }
+    }
+
     private void increment(short key, long n) {
         final int index = key - Sketch.keyOffset;
         final int p = index >>> Sketch.pageBits;
-        AtomicLongArray page = pages.get(p);
-        if (page == null) {
-            pages.compareAndSet(p, null, new AtomicLongArray(Sketch.pageSize));
-            page = pages.get(p);
-        }
         final int i = index & (Sketch.pageSize - 1);
+        AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>> stripes = binStripes.get();
+        if (stripes == null) {
+            final AtomicLongArray page = page(pages, p);
+            final long c = page.get(i);
+            if (page.compareAndSet(i, c, Sketch.satAdd(c, n))) {
+                return;
+            }
+            // Another thread updated this bin at the same time: give threads their own tables.
+            stripes = useStripes();
+        }
+        final int t = (int) (Thread.currentThread().getId() & (binStripeCount - 1));
+        AtomicReferenceArray<AtomicLongArray> table = stripes.get(t);
+        if (table == null) {
+            stripes.compareAndSet(
+                    t, null, new AtomicReferenceArray<AtomicLongArray>(Sketch.pageCount));
+            table = stripes.get(t);
+        }
+        final AtomicLongArray page = page(table, p);
         if (n == 1) {
             // Overflowing would take 2^63 observations in one interval.
             page.getAndIncrement(i);
@@ -186,6 +223,23 @@ public final class SketchRecorder {
                 return;
             }
         }
+    }
+
+    /** Switches to per-thread bin tables, if not done yet. Package-private for tests. */
+    AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>> useStripes() {
+        binStripes.compareAndSet(
+                null,
+                new AtomicReferenceArray<AtomicReferenceArray<AtomicLongArray>>(binStripeCount));
+        return binStripes.get();
+    }
+
+    private static AtomicLongArray page(AtomicReferenceArray<AtomicLongArray> table, int p) {
+        final AtomicLongArray page = table.get(p);
+        if (page != null) {
+            return page;
+        }
+        table.compareAndSet(p, null, new AtomicLongArray(Sketch.pageSize));
+        return table.get(p);
     }
 
     private void updateMin(double value) {

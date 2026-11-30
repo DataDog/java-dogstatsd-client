@@ -56,6 +56,43 @@ public class SketchRecorderTest {
     }
 
     @Test
+    public void stripedTablesDrainExactly() throws Exception {
+        final double[] values = SketchTest.overflowingValues();
+        final Sketch expected = new Sketch();
+        expected.build(values, 1);
+
+        final SketchRecorder r = new SketchRecorder();
+        // Some bins in the shared table, the rest spread over per-thread tables.
+        for (int i = 0; i < values.length / 3; i++) {
+            r.add(values[i]);
+        }
+        r.useStripes();
+        final List<Thread> threads = new ArrayList<>();
+        for (int t = 0; t < 4; t++) {
+            final int first = values.length / 3 + t;
+            final Thread thread =
+                    new Thread(
+                            new Runnable() {
+                                @Override
+                                public void run() {
+                                    for (int i = first; i < values.length; i += 4) {
+                                        r.add(values[i]);
+                                    }
+                                }
+                            });
+            thread.start();
+            thread.join();
+            threads.add(thread);
+        }
+        final Sketch dst = new Sketch();
+        r.drainTo(dst);
+        SketchTest.assertSameSketch(expected, dst, SketchTest.sumDelta(values));
+
+        r.drainTo(dst);
+        assertEquals(0, dst.count());
+    }
+
+    @Test
     public void drainReplacesDestinationContent() {
         final SketchRecorder r = new SketchRecorder();
         final Sketch dst = new Sketch();
