@@ -203,12 +203,55 @@ public class SketchTest {
     }
 
     @Test
+    public void mergeMatchesBuild() {
+        final double[] values = overflowingValues();
+        final Sketch built = new Sketch();
+        built.build(values, 1);
+
+        final double[] mixed = shuffled(values, 42);
+        final Sketch a = new Sketch();
+        final Sketch b = new Sketch();
+        a.build(Arrays.copyOfRange(mixed, 0, mixed.length / 3), 1);
+        for (int i = mixed.length / 3; i < mixed.length; i++) {
+            b.add(mixed[i]);
+        }
+        s.merge(a);
+        s.merge(b);
+        assertSameSketch(built, s, sumDelta(values));
+
+        // merge leaves its argument alone
+        final Sketch a2 = new Sketch();
+        a2.build(Arrays.copyOfRange(mixed, 0, mixed.length / 3), 1);
+        assertSameSketch(a2, a);
+    }
+
+    @Test
+    public void buildOverflowingAfterMerge() {
+        // merge() leaves bin arrays sized to its result, which is not a power of two.
+        final Sketch small = new Sketch();
+        small.build(new double[] {1, 2, 3}, 1);
+        s.merge(small);
+
+        final double[] values = overflowingValues();
+        s.build(values, 1);
+        final Sketch built = new Sketch();
+        built.build(values, 1);
+        assertSameSketch(built, s);
+    }
+
+    @Test
+    public void addInfinities() {
+        s.add(Double.POSITIVE_INFINITY);
+        s.add(Double.NEGATIVE_INFINITY);
+        assertBins(new short[] {Sketch.negInfKey, Sketch.posInfKey}, new long[] {1, 1});
+    }
+
+    @Test
     public void drainToMovesContentAndEmptiesSource() {
-        final Sketch expected = new Sketch();
-        expected.add(3);
-        expected.add(-4, 2);
         s.add(3);
         s.add(-4, 2);
+        final Sketch expected = new Sketch();
+        expected.merge(s);
 
         final Sketch dst = new Sketch();
         dst.add(100);
@@ -226,7 +269,6 @@ public class SketchTest {
 
     @Test
     public void drainToAfterOverflowingBuild() {
-        // build() leaves its ring buffer rotated once it overflows the bin limit.
         final double[] values = overflowingValues();
         final Sketch expected = new Sketch();
         expected.build(values, 1);
@@ -235,17 +277,9 @@ public class SketchTest {
         s.drainTo(dst);
         assertSameSketch(expected, dst);
 
-        // Both can overflow again with the buffers they ended up with.
+        // The source got dst's old (empty) buffers and can overflow again.
         s.build(values, 1);
         assertSameSketch(expected, s);
-        for (double v : shuffled(values, 3)) {
-            dst.add(v);
-        }
-        final double[] twice = Arrays.copyOf(values, 2 * values.length);
-        System.arraycopy(values, 0, twice, values.length, values.length);
-        final Sketch expectedTwice = new Sketch();
-        expectedTwice.build(twice, 1);
-        assertSameSketch(expectedTwice, dst, sumDelta(twice));
     }
 
     @Test
@@ -261,6 +295,26 @@ public class SketchTest {
     }
 
     @Test
+    public void mergeEmpty() {
+        s.add(2);
+        s.merge(new Sketch());
+        assertEquals(1, s.count());
+
+        final Sketch empty = new Sketch();
+        empty.merge(s);
+        assertSameSketch(s, empty);
+    }
+
+    @Test
+    public void mergeIntoItselfDoubles() {
+        s.build(new double[] {1, 2, 3}, 1);
+        s.merge(s);
+        final Sketch expected = new Sketch();
+        expected.build(new double[] {1, 2, 3}, 0.5);
+        assertSameSketch(expected, s);
+    }
+
+    @Test
     public void keys() {
         final double oneSmaller = Double.longBitsToDouble(Double.doubleToLongBits(1e-9) - 1);
         assertEquals(32767, key(1e300));
@@ -273,6 +327,15 @@ public class SketchTest {
         assertEquals(32767, key(Double.MAX_VALUE));
         assertEquals(32767, key(Double.POSITIVE_INFINITY));
         assertEquals(-32767, key(Double.NEGATIVE_INFINITY));
+    }
+
+    @Test
+    public void valueIsTheInverseOfKey() {
+        for (double v : new double[] {0, 1e-9, 0.5, 1, 3.7, 1234.5, 1e30, -2, -1e12}) {
+            assertEquals(key(v), key(Sketch.value(key(v))));
+        }
+        assertEquals(Double.POSITIVE_INFINITY, Sketch.value(Sketch.posInfKey), 0);
+        assertEquals(Double.NEGATIVE_INFINITY, Sketch.value(Sketch.negInfKey), 0);
     }
 
     @Test
