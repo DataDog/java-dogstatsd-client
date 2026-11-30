@@ -62,7 +62,8 @@ public class Sketch {
             return 0;
         }
 
-        int key = (int) Math.rint(Math.log(value) / logGamma) + bias;
+        // Compare as a double: casting first overflows for infinity.
+        final double key = Math.rint(Math.log(value) / logGamma) + bias;
         if (key > posInfKey) {
             return posInfKey;
         }
@@ -421,7 +422,10 @@ public class Sketch {
         }
 
         if (size == binKeys.length) {
-            int cap = Math.max(4, size * 2);
+            // The ring buffer below wraps at binLimit, so the arrays must not grow past it. They
+            // can
+            // have any size up to it after merge().
+            int cap = Math.min(binLimit, Math.max(4, size * 2));
             binKeys = Arrays.copyOf(binKeys, cap);
             binCounts = Arrays.copyOf(binCounts, cap);
         }

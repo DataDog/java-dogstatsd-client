@@ -226,6 +226,13 @@ public class SketchTest {
     }
 
     @Test
+    public void addInfinities() {
+        s.add(Double.POSITIVE_INFINITY);
+        s.add(Double.NEGATIVE_INFINITY);
+        assertBins(new short[] {Sketch.negInfKey, Sketch.posInfKey}, new long[] {1, 1});
+    }
+
+    @Test
     public void mergeEmpty() {
         s.add(2);
         s.merge(new Sketch());
@@ -255,6 +262,9 @@ public class SketchTest {
         assertEquals(0, key(-oneSmaller));
         assertEquals(-Sketch.bias, key(-1));
         assertEquals(-32767, key(-1e300));
+        assertEquals(32767, key(Double.MAX_VALUE));
+        assertEquals(32767, key(Double.POSITIVE_INFINITY));
+        assertEquals(-32767, key(Double.NEGATIVE_INFINITY));
     }
 
     @Test
