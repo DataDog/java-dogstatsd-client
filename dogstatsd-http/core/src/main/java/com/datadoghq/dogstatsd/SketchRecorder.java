@@ -237,11 +237,8 @@ public final class SketchRecorder {
             table = stripes.get(t);
         }
         final AtomicLongArray page = page(table, p);
-        if (n == 1) {
-            // Overflowing would take 2^63 observations in one interval.
-            page.getAndIncrement(i);
-            return;
-        }
+        // Saturating, even for single observations: a weighted add or merge may have saturated
+        // the bin already.
         while (true) {
             final long c = page.get(i);
             if (page.compareAndSet(i, c, Sketch.satAdd(c, n))) {

@@ -164,6 +164,26 @@ public class SketchRecorderTest {
     }
 
     @Test
+    public void singleObservationsSaturateToo() {
+        for (boolean striped : new boolean[] {false, true}) {
+            final SketchRecorder r = new SketchRecorder();
+            if (striped) {
+                r.useStripes();
+            }
+            r.add(1, Long.MAX_VALUE);
+            r.add(1);
+            r.add(1);
+            r.add(1, Long.MAX_VALUE);
+            final Sketch dst = new Sketch();
+            r.drainTo(dst);
+            assertEquals(Long.MAX_VALUE, dst.count());
+            final List<long[]> bins = SketchTest.binsOf(dst);
+            assertEquals(1, bins.size());
+            assertEquals(Long.MAX_VALUE, bins.get(0)[1]);
+        }
+    }
+
+    @Test
     public void rejectsInvalidArguments() {
         final SketchRecorder r = new SketchRecorder();
         assertThrows(
