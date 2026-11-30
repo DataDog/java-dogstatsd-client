@@ -22,9 +22,9 @@ import org.openjdk.jmh.annotations.Warmup;
 /** Where the time of a single-threaded {@link Sketch#add} goes. */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
-@Warmup(iterations = 5, time = 1)
-@Measurement(iterations = 5, time = 1)
-@Fork(2)
+@Warmup(iterations = 2, time = 1)
+@Measurement(iterations = 3, time = 1)
+@Fork(1)
 @State(Scope.Thread)
 public class SketchAddBreakdownBenchmark {
     static final int valueCount = 1 << 16;
