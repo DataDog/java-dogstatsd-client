@@ -170,10 +170,7 @@ public class DirectHttpClient {
      * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
      */
     public void gauge(String name, double value, long ts, List<String> tags) {
-        withTagsHostAndCardinality(seriesBuilder.gauge(prefixed(name)), tags)
-                .setInterval(defaultInterval)
-                .addPoint(ts, value)
-                .close();
+        gauge(name, value, ts, resolve(tags));
     }
 
     /**
@@ -190,10 +187,7 @@ public class DirectHttpClient {
      * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
      */
     public void count(String name, double value, long ts, List<String> tags) {
-        withTagsHostAndCardinality(seriesBuilder.rate(prefixed(name)), tags)
-                .setInterval(defaultInterval)
-                .addPoint(ts, value / defaultInterval)
-                .close();
+        count(name, value, ts, resolve(tags));
     }
 
     /**
@@ -211,10 +205,104 @@ public class DirectHttpClient {
      */
     public void distribution(
             String name, double[] values, double sampleRate, long ts, List<String> tags) {
-        sketchBuffer.build(values, sampleRate);
-        withTagsHostAndCardinality(sketchesBuilder.sketch(prefixed(name)), tags)
-                .addPoint(ts, sketchBuffer)
+        distribution(name, values, sampleRate, ts, resolve(tags));
+    }
+
+    /**
+     * Returns a batch recording metrics that all share the given tags.
+     *
+     * <p>The tags are processed once, when the batch is created, instead of on every metric: this
+     * suits applications keeping a registry of metrics grouped by tags. The batch keeps a copy of
+     * the tags, so later changes to {@code tags} do not affect it. It stays valid across {@link
+     * #flush} calls and can be kept alongside the group it was created for.
+     *
+     * @param tags the tags to attach to every metric of the batch, see {@link DirectHttpClient} for
+     *     the handling of special values.
+     * @return a new batch.
+     */
+    public Batch batch(List<String> tags) {
+        final List<String> copy = tags == null ? null : new ArrayList<>(tags);
+        return new Batch(resolve(copy));
+    }
+
+    /**
+     * Records metrics sharing the same tags. Obtained via {@link DirectHttpClient#batch}.
+     *
+     * <p>Produces the same payloads as the equivalent {@link DirectHttpClient} methods. Like the
+     * client, it is not thread safe.
+     */
+    public final class Batch {
+        private final ResolvedTags tags;
+
+        private Batch(final ResolvedTags tags) {
+            this.tags = tags;
+        }
+
+        /**
+         * Records a gauge point, see {@link DirectHttpClient#gauge}.
+         *
+         * @param name the metric name, to which the client prefix is prepended.
+         * @param value the gauge value.
+         * @param ts the timestamp of the point in seconds since Unix epoch.
+         * @return this batch.
+         * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
+         */
+        public Batch gauge(String name, double value, long ts) {
+            DirectHttpClient.this.gauge(name, value, ts, tags);
+            return this;
+        }
+
+        /**
+         * Records a count point, see {@link DirectHttpClient#count}.
+         *
+         * @param name the metric name, to which the client prefix is prepended.
+         * @param value the count accumulated over the interval starting at {@code ts}.
+         * @param ts the timestamp of the point in seconds since Unix epoch.
+         * @return this batch.
+         * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
+         */
+        public Batch count(String name, double value, long ts) {
+            DirectHttpClient.this.count(name, value, ts, tags);
+            return this;
+        }
+
+        /**
+         * Records a distribution point from observations, see {@link
+         * DirectHttpClient#distribution(String, double[], double, long, List)}.
+         *
+         * @param name the metric name, to which the client prefix is prepended.
+         * @param values the observations to summarize.
+         * @param sampleRate the sampling rate used to collect {@code values}, in {@code (0, 1]}.
+         * @param ts the timestamp of the point in seconds since Unix epoch.
+         * @return this batch.
+         * @throws IllegalArgumentException if {@code sampleRate} is {@code NaN}, not positive, or
+         *     greater than 1.
+         * @throws BufferOverflowException if the encoded metric exceeds the maximum payload size.
+         */
+        public Batch distribution(String name, double[] values, double sampleRate, long ts) {
+            DirectHttpClient.this.distribution(name, values, sampleRate, ts, tags);
+            return this;
+        }
+    }
+
+    private void gauge(String name, double value, long ts, ResolvedTags tags) {
+        tags.applyTo(seriesBuilder.gauge(prefixed(name)))
+                .setInterval(defaultInterval)
+                .addPoint(ts, value)
                 .close();
+    }
+
+    private void count(String name, double value, long ts, ResolvedTags tags) {
+        tags.applyTo(seriesBuilder.rate(prefixed(name)))
+                .setInterval(defaultInterval)
+                .addPoint(ts, value / defaultInterval)
+                .close();
+    }
+
+    private void distribution(
+            String name, double[] values, double sampleRate, long ts, ResolvedTags tags) {
+        sketchBuffer.build(values, sampleRate);
+        tags.applyTo(sketchesBuilder.sketch(prefixed(name))).addPoint(ts, sketchBuffer).close();
     }
 
     private String prefixed(final String name) {
@@ -222,16 +310,34 @@ public class DirectHttpClient {
     }
 
     /**
-     * Applies the tags to the metric, splitting comma-separated tags if enabled, then extracting
-     * the host tag into the host resource and the cardinality tag into the tags cardinality. The
-     * cardinality tag itself is kept in the tags.
+     * Splits comma-separated tags if enabled, then extracts the host tag into the host resource and
+     * the cardinality tag into the tags cardinality. The cardinality tag itself is kept in the
+     * tags.
      */
-    private <T extends Metric<T>> T withTagsHostAndCardinality(
-            final T metric, final List<String> tags) {
+    private ResolvedTags resolve(final List<String> tags) {
         final List<String> t = splitTags ? splitOnComma(tags) : tags;
-        return metric.setTags(withoutHostTags(t))
-                .setResources(hostResource(hostTag(t)))
-                .setTagsCardinality(cardinality(cardinalityTag(t)));
+        return new ResolvedTags(
+                withoutHostTags(t), hostResource(hostTag(t)), cardinality(cardinalityTag(t)));
+    }
+
+    /** Tags, resources and cardinality to apply to a metric, derived from the user tags. */
+    private static final class ResolvedTags {
+        final List<String> tags;
+        final List<String> resources;
+        final TagsCardinality cardinality;
+
+        ResolvedTags(
+                final List<String> tags,
+                final List<String> resources,
+                final TagsCardinality cardinality) {
+            this.tags = tags;
+            this.resources = resources;
+            this.cardinality = cardinality;
+        }
+
+        <T extends Metric<T>> T applyTo(final T metric) {
+            return metric.setTags(tags).setResources(resources).setTagsCardinality(cardinality);
+        }
     }
 
     /**
