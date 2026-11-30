@@ -63,13 +63,17 @@ public class SketchTest {
         assertEquals(expected.min(), actual.min(), 0);
         assertEquals(expected.max(), actual.max(), 0);
         assertEquals(expected.count(), actual.count());
+        assertSameBins(expected, actual);
+        assertEquals(expected.sum(), actual.sum(), sumDelta);
+    }
+
+    static void assertSameBins(Sketch expected, Sketch actual) {
         assertEquals(expected.size(), actual.size());
         final List<long[]> e = binsOf(expected);
         final List<long[]> a = binsOf(actual);
         for (int i = 0; i < e.size(); i++) {
             assertArrayEquals("bin " + i, e.get(i), a.get(i));
         }
-        assertEquals(expected.sum(), actual.sum(), sumDelta);
     }
 
     /** A bound on the rounding error of summing values in any order. */
@@ -368,6 +372,21 @@ public class SketchTest {
                 }) {
             assertEquals("value " + v, Sketch.exactKey(v), key(v));
         }
+    }
+
+    @Test
+    public void nanAndReservedKeys() {
+        // NaN maps to key 0, whatever its sign bit; build() does not reject it.
+        final double negativeNaN = Double.longBitsToDouble(0xfff8000000000000L);
+        for (double v : new double[] {Double.NaN, negativeNaN}) {
+            assertEquals(0, key(v));
+            assertEquals(0, Sketch.exactKey(v));
+        }
+        s.build(new double[] {1, negativeNaN}, 1);
+        assertEquals(2, s.count());
+        // Short.MIN_VALUE is never a key: the backend reserves it for non-DDSketch data.
+        assertEquals(Short.MIN_VALUE + 1, key(Double.NEGATIVE_INFINITY));
+        assertEquals(Short.MIN_VALUE + 1, key(-Double.MAX_VALUE));
     }
 
     @Test

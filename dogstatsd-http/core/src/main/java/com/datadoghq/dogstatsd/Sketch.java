@@ -113,7 +113,9 @@ public class Sketch {
         if (value < 0) {
             return (short) -key(-value);
         }
-        if (value < minValue) {
+        // Also catches NaN, which maps to key 0 like in exactKey: the table lookups below would
+        // overflow for a NaN with the sign bit set.
+        if (!(value >= minValue)) {
             return 0;
         }
         if (value > Double.MAX_VALUE) {

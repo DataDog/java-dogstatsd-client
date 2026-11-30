@@ -93,6 +93,49 @@ public class SketchRecorderTest {
     }
 
     @Test
+    public void drainWithoutBinsKeepsSummaryForNextDrain() {
+        final SketchRecorder r = new SketchRecorder();
+        final Sketch dst = new Sketch();
+        // An add whose summary is recorded, but not yet its bin, when a drain runs.
+        r.updateMin(5);
+        r.updateMax(5);
+        r.addSum(5);
+        r.drainTo(dst);
+        assertEquals(0, dst.count());
+        r.increment(Sketch.key(5), 1);
+        r.drainTo(dst);
+        assertEquals(1, dst.count());
+        assertEquals(5, dst.sum(), 0);
+        assertEquals(5, dst.min(), 0);
+        assertEquals(5, dst.max(), 0);
+    }
+
+    @Test
+    public void minAndMaxFallInDrainedBins() {
+        final SketchRecorder r = new SketchRecorder();
+        final Sketch dst = new Sketch();
+        // x = 1 records its summary, then a drain runs before its bin is written.
+        r.updateMin(1);
+        r.updateMax(1);
+        r.addSum(1);
+        r.add(2);
+        r.drainTo(dst);
+        assertEquals(1, dst.count());
+        assertEquals(Sketch.key(2), Sketch.key(dst.min()));
+        assertEquals(2, dst.max(), 0);
+        // x's sum went with this drain.
+        assertEquals(3, dst.sum(), 0);
+        // Its bin lands in the next drain, along with y = 50, which records min 50.
+        r.add(50);
+        r.increment(Sketch.key(1), 1);
+        r.drainTo(dst);
+        assertEquals(2, dst.count());
+        assertEquals(Sketch.key(1), Sketch.key(dst.min()));
+        assertEquals(50, dst.max(), 0);
+        assertEquals(50, dst.sum(), 0);
+    }
+
+    @Test
     public void drainReplacesDestinationContent() {
         final SketchRecorder r = new SketchRecorder();
         final Sketch dst = new Sketch();
@@ -206,13 +249,23 @@ public class SketchRecorderTest {
                 expected.add((w + 1) * (1 + i % 5000));
             }
         }
-        SketchTest.assertSameSketch(expected, total, 1e-3 * expected.sum());
-        assertEquals((long) writers * perWriter, total.count());
+        // Bins and counts are exact. Sums are exact up to rounding: every observation is a small
+        // integer. Min and max may be estimates within their bin when drains raced with adds.
+        SketchTest.assertSameBins(expected, total);
+        assertEquals(expected.count(), total.count());
+        assertEquals(expected.sum(), total.sum(), 1e-9 * expected.sum());
+        assertEquals(Sketch.key(expected.min()), Sketch.key(total.min()));
+        assertEquals(Sketch.key(expected.max()), Sketch.key(total.max()));
         assertEquals(true, drains > 1);
     }
 
-    /** The bins of a drained sketch add up to its count. */
+    /** The bins of a drained sketch add up to its count, and its min and max fall in its bins. */
     private static void assertConsistent(Sketch sketch) {
+        if (sketch.count() > 0) {
+            final List<long[]> bins = SketchTest.binsOf(sketch);
+            assertEquals(bins.get(0)[0], Sketch.key(sketch.min()));
+            assertEquals(bins.get(bins.size() - 1)[0], Sketch.key(sketch.max()));
+        }
         final long[] sum = {0};
         sketch.bins(
                 new Sketch.BinConsumer() {

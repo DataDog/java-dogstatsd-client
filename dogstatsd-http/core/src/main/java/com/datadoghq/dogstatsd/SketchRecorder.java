@@ -29,8 +29,10 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * minimum and maximum with atomic operations. Threads only contend when they update the same bin.
  *
  * <p>Bin counts are exact: every observation is counted in exactly one drain, and the count of a
- * drained sketch always matches its bins. The sum, minimum and maximum of an observation recorded
- * while a drain is in progress may be reported in the next drain instead.
+ * drained sketch always matches its bins. The sum of an observation recorded while a drain is in
+ * progress may be reported in the previous or next drain instead. Its minimum and maximum may be
+ * replaced by an estimate from the bins, within the sketch's relative accuracy, so that the minimum
+ * and maximum of a drained sketch always fall in its lowest and highest bins.
  */
 public final class SketchRecorder {
     private static final long posInfBits = Double.doubleToRawLongBits(Double.POSITIVE_INFINITY);
@@ -148,15 +150,36 @@ public final class SketchRecorder {
         final double sum = drainSum();
         final long count = state[0];
         if (count == 0) {
+            // Observations whose summary is recorded but whose bin is not yet: hand their summary
+            // back to the next drain, which will see their bins.
+            if (sum != 0) {
+                addSum(sum);
+            }
+            updateMin(min);
+            updateMax(max);
             return;
         }
-        // An earlier drain may have taken the minimum or maximum of observations whose bins land
-        // here: estimate them from the bins.
-        if (min == Double.POSITIVE_INFINITY) {
-            min = Sketch.value((short) state[1]);
+        // Observations recorded while a drain runs can have their summary and their bin taken by
+        // different drains, so the minimum and maximum may belong to observations outside these
+        // bins, or be missing. Keep them only when they fall in the lowest and highest bins;
+        // otherwise estimate them from the bins, within the sketch's relative accuracy.
+        final short lowest = (short) state[1];
+        final short highest = (short) state[2];
+        final boolean estimatedMin = Sketch.key(min) != lowest;
+        final boolean estimatedMax = Sketch.key(max) != highest;
+        if (estimatedMin) {
+            min = Sketch.value(lowest);
         }
-        if (max == Double.NEGATIVE_INFINITY) {
-            max = Sketch.value((short) state[2]);
+        if (estimatedMax) {
+            max = Sketch.value(highest);
+        }
+        if (min > max) {
+            // Only possible with a single bin and one estimate: keep the recorded value.
+            if (estimatedMin) {
+                min = max;
+            } else {
+                max = min;
+            }
         }
         dst.count = count;
         dst.sum = sum;
@@ -190,7 +213,9 @@ public final class SketchRecorder {
         }
     }
 
-    private void increment(short key, long n) {
+    // The steps of add(), package-private so tests can interleave them with drains.
+
+    void increment(short key, long n) {
         final int index = key - Sketch.keyOffset;
         final int p = index >>> Sketch.pageBits;
         final int i = index & (Sketch.pageSize - 1);
@@ -242,7 +267,7 @@ public final class SketchRecorder {
         return table.get(p);
     }
 
-    private void updateMin(double value) {
+    void updateMin(double value) {
         while (true) {
             final long bits = minBits.get();
             if (!(value < Double.longBitsToDouble(bits))) {
@@ -254,7 +279,7 @@ public final class SketchRecorder {
         }
     }
 
-    private void updateMax(double value) {
+    void updateMax(double value) {
         while (true) {
             final long bits = maxBits.get();
             if (!(value > Double.longBitsToDouble(bits))) {
@@ -270,7 +295,7 @@ public final class SketchRecorder {
      * Adds to the sum, with a single cell while uncontended, and per-thread cells once a thread
      * loses a race on it.
      */
-    private void addSum(double value) {
+    void addSum(double value) {
         AtomicLongArray stripes = sumStripes.get();
         if (stripes == null) {
             final long bits = sumBase.get();
