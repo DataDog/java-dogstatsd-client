@@ -47,6 +47,9 @@ public class Sketch {
     static final int pageCount = 1 << (16 - pageBits);
 
     long[][] pages = new long[pageCount][];
+    // Bit p is set when page p has non-zero bins, so that clearing and reading bins only visits
+    // those pages.
+    long[] usedPages = new long[pageCount / 64];
     // Number of non-zero bins.
     int populated;
 
@@ -188,26 +191,26 @@ public class Sketch {
     public void bins(BinConsumer consumer) {
         int fold = populated - binLimit;
         long folded = 0;
-        for (int p = 0; p < pageCount; p++) {
-            final long[] page = pages[p];
-            if (page == null) {
-                continue;
-            }
-            for (int i = 0; i < pageSize; i++) {
-                long c = page[i];
-                if (c == 0) {
-                    continue;
+        for (int w = 0; w < usedPages.length; w++) {
+            for (long used = usedPages[w]; used != 0; used &= used - 1) {
+                final int p = (w << 6) | Long.numberOfTrailingZeros(used);
+                final long[] page = pages[p];
+                for (int i = 0; i < pageSize; i++) {
+                    long c = page[i];
+                    if (c == 0) {
+                        continue;
+                    }
+                    if (fold > 0) {
+                        folded = satAdd(folded, c);
+                        fold--;
+                        continue;
+                    }
+                    if (folded != 0) {
+                        c = satAdd(c, folded);
+                        folded = 0;
+                    }
+                    consumer.consumeBin(keyAt(p, i), c);
                 }
-                if (fold > 0) {
-                    folded = satAdd(folded, c);
-                    fold--;
-                    continue;
-                }
-                if (folded != 0) {
-                    c = satAdd(c, folded);
-                    folded = 0;
-                }
-                consumer.consumeBin(keyAt(p, i), c);
             }
         }
     }
@@ -309,10 +312,11 @@ public class Sketch {
     /** Removes every observation from the sketch, so it can be reused for the next interval. */
     public void clear() {
         if (populated > 0) {
-            for (long[] page : pages) {
-                if (page != null) {
-                    Arrays.fill(page, 0);
+            for (int w = 0; w < usedPages.length; w++) {
+                for (long used = usedPages[w]; used != 0; used &= used - 1) {
+                    Arrays.fill(pages[(w << 6) | Long.numberOfTrailingZeros(used)], 0);
                 }
+                usedPages[w] = 0;
             }
         }
         populated = 0;
@@ -337,14 +341,17 @@ public class Sketch {
             throw new IllegalArgumentException("cannot drain a sketch into itself");
         }
         final long[][] dstPages = dst.pages;
+        final long[] dstUsedPages = dst.usedPages;
         final int dstPopulated = dst.populated;
         dst.pages = pages;
+        dst.usedPages = usedPages;
         dst.populated = populated;
         dst.min = min;
         dst.max = max;
         dst.sum = sum;
         dst.count = count;
         pages = dstPages;
+        usedPages = dstUsedPages;
         populated = dstPopulated;
         clear();
     }
@@ -398,15 +405,15 @@ public class Sketch {
         }
         addSummary(other.min, other.max, other.sum, other.count);
         // Reads each bin of other before updating it, so merging a sketch into itself works too.
-        for (int p = 0; p < pageCount; p++) {
-            final long[] page = other.pages[p];
-            if (page == null) {
-                continue;
-            }
-            for (int i = 0; i < pageSize; i++) {
-                final long c = page[i];
-                if (c != 0) {
-                    increment(keyAt(p, i), c);
+        for (int w = 0; w < other.usedPages.length; w++) {
+            for (long used = other.usedPages[w]; used != 0; used &= used - 1) {
+                final int p = (w << 6) | Long.numberOfTrailingZeros(used);
+                final long[] page = other.pages[p];
+                for (int i = 0; i < pageSize; i++) {
+                    final long c = page[i];
+                    if (c != 0) {
+                        increment(keyAt(p, i), c);
+                    }
                 }
             }
         }
@@ -437,6 +444,7 @@ public class Sketch {
         final long c = page[i];
         if (c == 0) {
             populated++;
+            usedPages[p >>> 6] |= 1L << p;
         }
         page[i] = satAdd(c, n);
     }

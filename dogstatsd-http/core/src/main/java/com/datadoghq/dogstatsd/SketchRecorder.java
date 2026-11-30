@@ -110,14 +110,14 @@ public final class SketchRecorder {
         updateMin(other.min);
         updateMax(other.max);
         addSum(other.sum);
-        for (int p = 0; p < Sketch.pageCount; p++) {
-            final long[] page = other.pages[p];
-            if (page == null) {
-                continue;
-            }
-            for (int i = 0; i < Sketch.pageSize; i++) {
-                if (page[i] != 0) {
-                    increment(Sketch.keyAt(p, i), page[i]);
+        for (int w = 0; w < other.usedPages.length; w++) {
+            for (long used = other.usedPages[w]; used != 0; used &= used - 1) {
+                final int p = (w << 6) | Long.numberOfTrailingZeros(used);
+                final long[] page = other.pages[p];
+                for (int i = 0; i < Sketch.pageSize; i++) {
+                    if (page[i] != 0) {
+                        increment(Sketch.keyAt(p, i), page[i]);
+                    }
                 }
             }
         }
