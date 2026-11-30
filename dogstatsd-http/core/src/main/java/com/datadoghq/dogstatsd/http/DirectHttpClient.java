@@ -344,13 +344,12 @@ public class DirectHttpClient {
 
     /**
      * Splits comma-separated tags if enabled, then extracts the host tag into the host resource and
-     * the cardinality tag into the tags cardinality. The cardinality tag itself is kept in the
-     * tags.
+     * the cardinality tag into the tags cardinality. Both are removed from the tags.
      */
     private ResolvedTags resolve(final List<String> tags) {
         final List<String> t = splitTags ? splitOnComma(tags) : tags;
         return new ResolvedTags(
-                withoutHostTags(t), hostResource(hostTag(t)), cardinality(cardinalityTag(t)));
+                withoutExtractedTags(t), hostResource(hostTag(t)), cardinality(cardinalityTag(t)));
     }
 
     /** Tags, resources and cardinality to apply to a metric, derived from the user tags. */
