@@ -226,6 +226,20 @@ public class SketchTest {
     }
 
     @Test
+    public void buildOverflowingAfterMerge() {
+        // merge() leaves bin arrays sized to its result, which is not a power of two.
+        final Sketch small = new Sketch();
+        small.build(new double[] {1, 2, 3}, 1);
+        s.merge(small);
+
+        final double[] values = overflowingValues();
+        s.build(values, 1);
+        final Sketch built = new Sketch();
+        built.build(values, 1);
+        assertSameSketch(built, s);
+    }
+
+    @Test
     public void addInfinities() {
         s.add(Double.POSITIVE_INFINITY);
         s.add(Double.NEGATIVE_INFINITY);
