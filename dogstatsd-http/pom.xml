@@ -184,6 +184,7 @@
                         <extensions>true</extensions>
                         <configuration>
                             <publishingServerId>central</publishingServerId>
+                            <autoPublish>true</autoPublish>
                             <waitUntil>validated</waitUntil>
                             <deploymentName>dogstatsd-http:${project.version}</deploymentName>
                             <!-- The aggregator pom is build-time only: children are flattened

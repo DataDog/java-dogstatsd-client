@@ -55,7 +55,7 @@ variables:
 # Releasing from a vX.Y.Z tag publishes that version, so no pom edit is needed
 # to cut a release. From any other ref the pom's own (snapshot) version is
 # published.
-deploy_to_sonatype:
+deploy_java_dogstatsd_client:
   extends: .sonatype_release
   before_script:
     # v1.2.3 -> -Dversion=1.2.3
