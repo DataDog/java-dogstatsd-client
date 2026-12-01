@@ -211,7 +211,8 @@ public class DirectHttpClient {
 
     /**
      * Records a distribution point from a sketch the application built, for example by adding
-     * observations to it with {@link Sketch#add} as they happen.
+     * observations to it with {@link Sketch#add} as they happen, or drained from a {@link
+     * com.datadoghq.dogstatsd.SketchRecorder} fed by several threads.
      *
      * <p>The sketch is read before this method returns, so it can be cleared and reused right
      * after.

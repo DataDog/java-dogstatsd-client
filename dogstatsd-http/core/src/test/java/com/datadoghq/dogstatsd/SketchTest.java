@@ -63,13 +63,25 @@ public class SketchTest {
         assertEquals(expected.min(), actual.min(), 0);
         assertEquals(expected.max(), actual.max(), 0);
         assertEquals(expected.count(), actual.count());
+        assertSameBins(expected, actual);
+        assertEquals(expected.sum(), actual.sum(), sumDelta);
+    }
+
+    /** Adds the content of from to into, for accumulating drained sketches in tests. */
+    static void accumulate(Sketch into, Sketch from) {
+        if (from.count() > 0) {
+            into.addSummary(from.min(), from.max(), from.sum(), from.count());
+            into.addBins(from);
+        }
+    }
+
+    static void assertSameBins(Sketch expected, Sketch actual) {
         assertEquals(expected.size(), actual.size());
         final List<long[]> e = binsOf(expected);
         final List<long[]> a = binsOf(actual);
         for (int i = 0; i < e.size(); i++) {
             assertArrayEquals("bin " + i, e.get(i), a.get(i));
         }
-        assertEquals(expected.sum(), actual.sum(), sumDelta);
     }
 
     /** A bound on the rounding error of summing values in any order. */
@@ -203,6 +215,13 @@ public class SketchTest {
     }
 
     @Test
+    public void addInfinities() {
+        s.add(Double.POSITIVE_INFINITY);
+        s.add(Double.NEGATIVE_INFINITY);
+        assertBins(new short[] {Sketch.negInfKey, Sketch.posInfKey}, new long[] {1, 1});
+    }
+
+    @Test
     public void drainToMovesContentAndEmptiesSource() {
         final Sketch expected = new Sketch();
         expected.add(3);
@@ -226,7 +245,6 @@ public class SketchTest {
 
     @Test
     public void drainToAfterOverflowingBuild() {
-        // build() leaves its ring buffer rotated once it overflows the bin limit.
         final double[] values = overflowingValues();
         final Sketch expected = new Sketch();
         expected.build(values, 1);
@@ -235,17 +253,9 @@ public class SketchTest {
         s.drainTo(dst);
         assertSameSketch(expected, dst);
 
-        // Both can overflow again with the buffers they ended up with.
+        // The source got dst's old (empty) buffers and can overflow again.
         s.build(values, 1);
         assertSameSketch(expected, s);
-        for (double v : shuffled(values, 3)) {
-            dst.add(v);
-        }
-        final double[] twice = Arrays.copyOf(values, 2 * values.length);
-        System.arraycopy(values, 0, twice, values.length, values.length);
-        final Sketch expectedTwice = new Sketch();
-        expectedTwice.build(twice, 1);
-        assertSameSketch(expectedTwice, dst, sumDelta(twice));
     }
 
     @Test
@@ -273,6 +283,71 @@ public class SketchTest {
         assertEquals(32767, key(Double.MAX_VALUE));
         assertEquals(32767, key(Double.POSITIVE_INFINITY));
         assertEquals(-32767, key(Double.NEGATIVE_INFINITY));
+    }
+
+    @Test
+    public void keyMatchesExactKey() {
+        final Random rnd = new Random(1);
+        for (int n = 0; n < 5_000_000; n++) {
+            // Uniform over exponents, from below minValue to above the largest key.
+            final double v =
+                    Math.exp((rnd.nextDouble() * 2 - 1) * 750) * (rnd.nextBoolean() ? 1 : -1);
+            assertEquals("value " + v, Sketch.exactKey(v), key(v));
+        }
+        for (int k = 1; k < Sketch.posInfKey; k++) {
+            // Values right around every rounding boundary, where the estimate is least precise.
+            final double boundary = Math.exp((k - 0.5 - Sketch.bias) * Sketch.logGamma);
+            double v = boundary;
+            for (int ulp = 0; ulp < 4; ulp++) {
+                assertEquals("value " + v, Sketch.exactKey(v), key(v));
+                assertEquals("value " + -v, Sketch.exactKey(-v), key(-v));
+                v = Math.nextUp(v);
+            }
+            v = boundary;
+            for (int ulp = 0; ulp < 4; ulp++) {
+                v = Math.nextAfter(v, Double.NEGATIVE_INFINITY);
+                assertEquals("value " + v, Sketch.exactKey(v), key(v));
+            }
+        }
+        for (double v :
+                new double[] {
+                    0,
+                    -0.0,
+                    1e-9,
+                    Double.MIN_VALUE,
+                    Double.MIN_NORMAL,
+                    1,
+                    2,
+                    Double.MAX_VALUE,
+                    Double.POSITIVE_INFINITY,
+                    Double.NEGATIVE_INFINITY
+                }) {
+            assertEquals("value " + v, Sketch.exactKey(v), key(v));
+        }
+    }
+
+    @Test
+    public void nanAndReservedKeys() {
+        // NaN maps to key 0, whatever its sign bit; build() does not reject it.
+        final double negativeNaN = Double.longBitsToDouble(0xfff8000000000000L);
+        for (double v : new double[] {Double.NaN, negativeNaN}) {
+            assertEquals(0, key(v));
+            assertEquals(0, Sketch.exactKey(v));
+        }
+        s.build(new double[] {1, negativeNaN}, 1);
+        assertEquals(2, s.count());
+        // Short.MIN_VALUE is never a key: the backend reserves it for non-DDSketch data.
+        assertEquals(Short.MIN_VALUE + 1, key(Double.NEGATIVE_INFINITY));
+        assertEquals(Short.MIN_VALUE + 1, key(-Double.MAX_VALUE));
+    }
+
+    @Test
+    public void valueIsTheInverseOfKey() {
+        for (double v : new double[] {0, 1e-9, 0.5, 1, 3.7, 1234.5, 1e30, -2, -1e12}) {
+            assertEquals(key(v), key(Sketch.value(key(v))));
+        }
+        assertEquals(Double.POSITIVE_INFINITY, Sketch.value(Sketch.posInfKey), 0);
+        assertEquals(Double.NEGATIVE_INFINITY, Sketch.value(Sketch.negInfKey), 0);
     }
 
     @Test

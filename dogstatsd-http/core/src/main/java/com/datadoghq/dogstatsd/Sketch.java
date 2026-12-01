@@ -7,8 +7,6 @@
 
 package com.datadoghq.dogstatsd;
 
-import java.util.Arrays;
-
 /**
  * Reusable DDSketch builder. Populates sum, min, max, count and distribution bins from
  * observations.
@@ -24,14 +22,14 @@ import java.util.Arrays;
  *
  * <p>Both give the same bins for the same observations, regardless of the order they are added in.
  *
- * <p>This implementation maintains at most 4096 bins with 64-bit counters.
+ * <p>Bin counts are kept in pages of 256 counters indexed by key, allocated as observations reach
+ * them, so adding an observation takes constant time. At most {@value #binLimit} bins are reported,
+ * with 64-bit counters: when more are populated, {@link #bins(BinConsumer)} folds the lowest ones
+ * into the lowest reported bin, prioritizing the accuracy of higher percentiles.
  *
- * <p>Prioritizes accuracy of higher key bins (higher percentiles) over lower ones when the number
- * of bins exceeds the limit.
- *
- * <p>Not thread safe.
+ * <p>Not thread safe: see {@link SketchRecorder} to record from several threads.
  */
-public class Sketch {
+public class Sketch extends Bins {
     static final double gamma = 130.0 / 128;
     static final double minValue = 1e-9;
     static final double logGamma = Math.log(gamma);
@@ -40,22 +38,24 @@ public class Sketch {
     static final short negInfKey = -posInfKey;
     static final int binLimit = 4096;
 
-    // Growable ring buffer up to binLimit elements.
-    short[] binKeys = new short[0];
-    long[] binCounts = new long[0];
-    int size;
-    int head;
+    // Keys span [negInfKey, posInfKey]; their bin index, key - keyOffset, is in [1, 65535].
+    static final int keyOffset = Short.MIN_VALUE;
+    static final int indexCount = 1 << 16;
 
-    private double[] values = new double[0];
+    /** Creates an empty sketch. */
+    public Sketch() {
+        super(indexCount);
+    }
 
     double min;
     double max;
     double sum;
     long count;
 
-    static short key(double value) {
+    /** Reference key computation, the same as the agent's. See {@link #key}. */
+    static short exactKey(double value) {
         if (value < 0) {
-            return (short) -key(-value);
+            return (short) -exactKey(-value);
         }
 
         if (value < minValue) {
@@ -68,6 +68,101 @@ public class Sketch {
             return posInfKey;
         }
         return (short) key;
+    }
+
+    // key(): log(v) / logGamma + bias for v = 2^e * m, m in [1, 2), is the sum of
+    //   exponentKey[e]: e * log(2) / logGamma + bias,
+    //   keyC[i]:        log(c) / logGamma, with c the mantissa truncated to its top tableBits bits,
+    //   log1p((m - c) / c) / logGamma, with (m - c) / c < 2^-tableBits so a short series converges.
+    static final int tableBits = 8;
+    static final long fractionMask = (1L << 52) - 1;
+    static final long tableMask = fractionMask & ~((1L << (52 - tableBits)) - 1);
+    static final long oneBits = Double.doubleToRawLongBits(1.0);
+    static final double[] exponentKey = new double[2048];
+    static final double[] keyC = new double[1 << tableBits];
+    static final double[] invC = new double[1 << tableBits];
+    static final double invLogGamma = 1 / logGamma;
+    static final double roundingMagic = 0x1.8p52;
+    // Bound on |key() estimate - exactKey() estimate|, in key units, with a wide margin: the
+    // estimate errs by under 4e-9 keys, mostly from truncating the log1p series.
+    static final double keyMargin = 1e-7;
+
+    static {
+        for (int e = 0; e < exponentKey.length; e++) {
+            exponentKey[e] = (e - 1023) * (Math.log(2) / logGamma) + bias;
+        }
+        for (int i = 0; i < keyC.length; i++) {
+            final double c = 1 + (double) i / keyC.length;
+            keyC[i] = Math.log(c) / logGamma;
+            invC[i] = 1 / c;
+        }
+    }
+
+    /**
+     * Returns the bin key of a value. Same as {@link #exactKey} without calling {@link Math#log},
+     * which costs several times more, except near rounding boundaries where it falls back to it, so
+     * the result is always identical.
+     */
+    static short key(double value) {
+        if (value < 0) {
+            return (short) -key(-value);
+        }
+        // Also catches NaN, which maps to key 0 like in exactKey: the table lookups below would
+        // overflow for a NaN with the sign bit set.
+        if (!(value >= minValue)) {
+            return 0;
+        }
+        if (value > Double.MAX_VALUE) {
+            return posInfKey;
+        }
+        // value is a finite normal double here. No int to double conversion, division or rounding
+        // call below: they are slow on some platforms.
+        final long bits = Double.doubleToRawLongBits(value);
+        final long fraction = bits & fractionMask;
+        final int i = (int) (fraction >>> (52 - tableBits));
+        final double m = Double.longBitsToDouble(fraction | oneBits);
+        final double c = Double.longBitsToDouble((fraction & tableMask) | oneBits);
+        final double t = (m - c) * invC[i];
+        // log1p(t) for 0 <= t < 2^-8, to 3 terms: the next one, t^4/4 < 6e-11, is under 4e-9 keys.
+        final double log1p = t * (1 - t * (0.5 - t * (1.0 / 3)));
+        // The key before rounding, bias included, and rounded to the nearest integer by adding and
+        // subtracting 1.5 * 2^52. Estimates that close to a half fall back to exactKey.
+        final double estimate = exponentKey[(int) (bits >>> 52)] + keyC[i] + log1p * invLogGamma;
+        final double rounded = (estimate + roundingMagic) - roundingMagic;
+        if (Math.abs(estimate - rounded) > 0.5 - keyMargin) {
+            return exactKey(value);
+        }
+        if (rounded > posInfKey) {
+            return posInfKey;
+        }
+        return (short) rounded;
+    }
+
+    /**
+     * Returns a value that maps to {@code key}, the inverse of {@link #key} up to the bin width.
+     */
+    static double value(short key) {
+        if (key < 0) {
+            return -value((short) -key);
+        }
+        if (key == 0) {
+            return 0;
+        }
+        if (key == posInfKey) {
+            return Double.POSITIVE_INFINITY;
+        }
+        // The center of the lowest bins falls below minValue, which would map back to key 0.
+        return Math.max(minValue, Math.exp((key - bias) * logGamma));
+    }
+
+    /** Returns the key of the bin at the given index. */
+    static short keyOf(int index) {
+        return (short) (index + keyOffset);
+    }
+
+    /** Returns the index of the bin for key. */
+    static int indexOf(short key) {
+        return key - keyOffset;
     }
 
     /** Receives (key, count) pairs from {@link #bins(BinConsumer)}. */
@@ -85,23 +180,32 @@ public class Sketch {
      * @return the number of populated bins fed to {@link #bins(BinConsumer)}.
      */
     public int size() {
-        return size;
+        return Math.min(populated, binLimit);
     }
 
     /**
-     * Feeds each populated bin to {@code consumer} in order.
+     * Feeds each populated bin to {@code consumer} in increasing key order. When more than {@value
+     * #binLimit} bins are populated, the lowest ones are folded into the lowest bin fed.
      *
      * @param consumer a consumer to feed sketch bins to.
      */
-    public void bins(BinConsumer consumer) {
-        int idx = head;
-        for (int i = 0; i < size; i++) {
-            consumer.consumeBin(binKeys[idx], binCounts[idx]);
-            idx++;
-            if (idx == binKeys.length) {
-                idx = 0;
-            }
-        }
+    public void bins(final BinConsumer consumer) {
+        forEachBin(
+                new Bins.Visitor() {
+                    int fold = populated - binLimit;
+                    long folded;
+
+                    @Override
+                    public void visit(int index, long count) {
+                        if (fold > 0) {
+                            folded = satAdd(folded, count);
+                            fold--;
+                            return;
+                        }
+                        consumer.consumeBin(keyOf(index), satAdd(count, folded));
+                        folded = 0;
+                    }
+                });
     }
 
     /**
@@ -145,15 +249,21 @@ public class Sketch {
      */
     public void build(long[] observations, double sampleRate) {
         validateSampleRate(sampleRate);
-        reset();
+        clear();
         if (observations == null || observations.length == 0) {
             return;
         }
-        ensureCapacity(observations.length);
+        final long weight = (long) (1 / sampleRate);
+        double lo = observations[0];
+        double hi = lo;
         for (int i = 0; i < observations.length; i++) {
-            values[i] = observations[i];
+            final double val = observations[i];
+            lo = Math.min(lo, val);
+            hi = Math.max(hi, val);
+            sum += val / sampleRate;
+            incrementIndex(key(val) - keyOffset, weight);
         }
-        buildInner(observations.length, sampleRate);
+        setSummary(lo, hi, observations.length, weight);
     }
 
     /**
@@ -169,28 +279,44 @@ public class Sketch {
      */
     public void build(double[] observations, double sampleRate) {
         validateSampleRate(sampleRate);
-        reset();
+        clear();
         if (observations == null || observations.length == 0) {
             return;
         }
-        ensureCapacity(observations.length);
-        System.arraycopy(observations, 0, values, 0, observations.length);
-        buildInner(observations.length, sampleRate);
+        final long weight = (long) (1 / sampleRate);
+        double lo = observations[0];
+        double hi = lo;
+        for (int i = 0; i < observations.length; i++) {
+            final double val = observations[i];
+            lo = Math.min(lo, val);
+            hi = Math.max(hi, val);
+            sum += val / sampleRate;
+            incrementIndex(key(val) - keyOffset, weight);
+        }
+        setSummary(lo, hi, observations.length, weight);
+    }
+
+    private void setSummary(double lo, double hi, int length, long weight) {
+        min = lo;
+        max = hi;
+        count = satMul(weight, length);
     }
 
     /** Removes every observation from the sketch, so it can be reused for the next interval. */
     public void clear() {
-        reset();
+        clearBins();
+        min = 0;
+        max = 0;
+        sum = 0;
+        count = 0;
     }
 
     /**
      * Moves the content of this sketch into {@code dst}, replacing what {@code dst} held, and
      * leaves this sketch empty.
      *
-     * <p>This swaps internal buffers, so it takes constant time and does not allocate: draining
-     * into the same {@code dst} every interval reuses its buffers. With a lock held for {@link
-     * #add} and for this call, a flushing thread can take a consistent snapshot of a sketch that
-     * other threads record into, and encode it after releasing the lock.
+     * <p>This swaps internal buffers and does not allocate: draining into the same {@code dst}
+     * every interval reuses its buffers.
      *
      * @param dst the sketch receiving the content.
      * @throws IllegalArgumentException if {@code dst} is this sketch.
@@ -199,19 +325,12 @@ public class Sketch {
         if (dst == this) {
             throw new IllegalArgumentException("cannot drain a sketch into itself");
         }
-        final short[] keys = dst.binKeys;
-        final long[] counts = dst.binCounts;
-        dst.binKeys = binKeys;
-        dst.binCounts = binCounts;
-        dst.size = size;
-        dst.head = head;
+        swapBins(dst);
         dst.min = min;
         dst.max = max;
         dst.sum = sum;
         dst.count = count;
-        binKeys = keys;
-        binCounts = counts;
-        reset();
+        clear();
     }
 
     /**
@@ -248,10 +367,10 @@ public class Sketch {
             return;
         }
         addSummary(value, value, value * count, count);
-        insert(key(value), count);
+        incrementIndex(key(value) - keyOffset, count);
     }
 
-    private void addSummary(double min, double max, double sum, long count) {
+    void addSummary(double min, double max, double sum, long count) {
         if (this.count == 0) {
             this.min = min;
             this.max = max;
@@ -263,68 +382,9 @@ public class Sketch {
         this.count = satAdd(this.count, count);
     }
 
-    /**
-     * Adds count to the bin for key, keeping bins sorted. When the bin limit is reached, the lowest
-     * bins are folded into the lowest remaining one, which gives the same result as {@link
-     * #buildInner} for the same set of keys.
-     */
-    private void insert(short key, long count) {
-        unwrap();
-        final int found = Arrays.binarySearch(binKeys, 0, size, key);
-        if (found >= 0) {
-            binCounts[found] = satAdd(binCounts[found], count);
-            return;
-        }
-        final int pos = -found - 1;
-
-        if (size < binLimit) {
-            if (size == binKeys.length) {
-                final int cap = Math.min(binLimit, Math.max(4, size * 2));
-                binKeys = Arrays.copyOf(binKeys, cap);
-                binCounts = Arrays.copyOf(binCounts, cap);
-            }
-            System.arraycopy(binKeys, pos, binKeys, pos + 1, size - pos);
-            System.arraycopy(binCounts, pos, binCounts, pos + 1, size - pos);
-            binKeys[pos] = key;
-            binCounts[pos] = count;
-            size++;
-            return;
-        }
-
-        if (pos == 0) {
-            // Below every bin: fold into the lowest one.
-            binCounts[0] = satAdd(binCounts[0], count);
-            return;
-        }
-        if (pos == 1) {
-            // The new bin becomes the lowest: it takes over the lowest bin's count.
-            binKeys[0] = key;
-            binCounts[0] = satAdd(binCounts[0], count);
-            return;
-        }
-        // Fold the lowest bin into the next one, then make room for the new bin below pos.
-        binCounts[1] = satAdd(binCounts[1], binCounts[0]);
-        System.arraycopy(binKeys, 1, binKeys, 0, pos - 1);
-        System.arraycopy(binCounts, 1, binCounts, 0, pos - 1);
-        binKeys[pos - 1] = key;
-        binCounts[pos - 1] = count;
-    }
-
-    /** Rotates the ring buffer left by build() so that bins start at index 0. */
-    private void unwrap() {
-        if (head == 0) {
-            return;
-        }
-        final short[] keys = new short[binKeys.length];
-        final long[] counts = new long[binCounts.length];
-        final int tail = binKeys.length - head;
-        System.arraycopy(binKeys, head, keys, 0, tail);
-        System.arraycopy(binKeys, 0, keys, tail, head);
-        System.arraycopy(binCounts, head, counts, 0, tail);
-        System.arraycopy(binCounts, 0, counts, tail, head);
-        binKeys = keys;
-        binCounts = counts;
-        head = 0;
+    /** Adds n, which must be positive, to the bin for key. */
+    void increment(short key, long n) {
+        incrementIndex(indexOf(key), n);
     }
 
     private static void validateSampleRate(double sampleRate) {
@@ -333,83 +393,9 @@ public class Sketch {
         }
     }
 
-    private void buildInner(int length, double sampleRate) {
-        Arrays.sort(values, 0, length);
-
-        final long sampleSize = (long) (1 / sampleRate);
-        min = values[0];
-        max = values[length - 1];
-        count = satMul(sampleSize, length);
-
-        short topKey = negInfKey - 1;
-        long topCount = 0;
-
-        for (int i = 0; i < length; i++) {
-            double val = values[i];
-            sum += val / sampleRate;
-
-            short key = key(val);
-
-            if (key == topKey) {
-                topCount = satAdd(topCount, sampleSize);
-            } else {
-                if (topCount > 0) {
-                    append(topKey, topCount);
-                }
-                topKey = key;
-                topCount = sampleSize;
-            }
-        }
-
-        append(topKey, topCount);
-    }
-
-    private void ensureCapacity(int needed) {
-        if (values.length < needed) {
-            values = new double[needed];
-        }
-    }
-
-    private void reset() {
-        min = 0;
-        max = 0;
-        sum = 0;
-        count = 0;
-        size = 0;
-        head = 0;
-    }
-
-    private void append(short key, long count) {
-        if (size >= binLimit) {
-            int next = head + 1;
-            if (next == binLimit) {
-                next = 0;
-            }
-            binCounts[next] = satAdd(binCounts[next], binCounts[head]);
-            binKeys[head] = key;
-            binCounts[head] = count;
-            head = next;
-            return;
-        }
-
-        if (size == binKeys.length) {
-            // The ring buffer below wraps at binLimit, so the arrays must not grow past it.
-            int cap = Math.min(binLimit, Math.max(4, size * 2));
-            binKeys = Arrays.copyOf(binKeys, cap);
-            binCounts = Arrays.copyOf(binCounts, cap);
-        }
-        binKeys[size] = key;
-        binCounts[size] = count;
-        size++;
-    }
-
     // a >= 0 && b >= 0
-    private static long satAdd(long a, long b) {
-        long r = a + b;
-        if (r < 0) {
-            r = Long.MAX_VALUE;
-        }
-        return r;
+    static long satAdd(long a, long b) {
+        return Bins.satAdd(a, b);
     }
 
     // a >= 0 && b >= 0
