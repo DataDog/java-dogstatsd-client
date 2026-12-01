@@ -77,6 +77,7 @@
                         <extensions>true</extensions>
                         <configuration>
                             <publishingServerId>central</publishingServerId>
+                            <autoPublish>true</autoPublish>
                             <waitUntil>validated</waitUntil>
                             <deploymentName>${project.artifactId}:${project.version}</deploymentName>
                         </configuration>
