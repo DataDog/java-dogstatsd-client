@@ -23,6 +23,9 @@ final class HttpCode {
         NAMES[400] = "400";
         NAMES[403] = "403";
         NAMES[404] = "404";
+        NAMES[405] = "405";
+        NAMES[408] = "408";
+        NAMES[413] = "413";
         NAMES[429] = "429";
         NAMES[500] = "500";
         NAMES[501] = "501";
