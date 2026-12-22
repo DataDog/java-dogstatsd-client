@@ -560,6 +560,61 @@ public class NonBlockingStatsDClient implements StatsDClient {
         protected abstract void writeValue(StringBuilder builder);
     }
 
+    // Keep the submitted value unboxed until aggregation needs a Number.
+    // NumericMessage.setValue stores any aggregate in the inherited value field.
+    private final class DoubleStatsDMessage extends StatsDMessage<Double> {
+        private final double initial;
+
+        DoubleStatsDMessage(
+                String aspect,
+                Message.Type type,
+                double initial,
+                double sampleRate,
+                long timestamp,
+                TagsCardinality card,
+                String[] tags) {
+            super(aspect, type, null, sampleRate, timestamp, card, tags);
+            this.initial = initial;
+        }
+
+        @Override
+        public Number getValue() {
+            return value == null ? Double.valueOf(initial) : value;
+        }
+
+        @Override
+        protected void writeValue(StringBuilder builder) {
+            double current = value == null ? initial : value.doubleValue();
+            builder.append(NUMBER_FORMATTER.get().format(current));
+        }
+    }
+
+    private final class LongStatsDMessage extends StatsDMessage<Long> {
+        private final long initial;
+
+        LongStatsDMessage(
+                String aspect,
+                Message.Type type,
+                long initial,
+                double sampleRate,
+                long timestamp,
+                TagsCardinality card,
+                String[] tags) {
+            super(aspect, type, null, sampleRate, timestamp, card, tags);
+            this.initial = initial;
+        }
+
+        @Override
+        public Number getValue() {
+            return value == null ? Long.valueOf(initial) : value;
+        }
+
+        @Override
+        protected void writeValue(StringBuilder builder) {
+            builder.append(value == null ? initial : value.longValue());
+        }
+    }
+
     void writeMessageTail(StringBuilder builder, TagsCardinality msgTagsCardinality) {
         if (msgTagsCardinality.value != null) {
             builder.append("|card:").append(msgTagsCardinality.value);
@@ -614,19 +669,8 @@ public class NonBlockingStatsDClient implements StatsDClient {
         if (Double.isNaN(sampleRate) || !isInvalidSample(sampleRate)) {
 
             sendMetric(
-                    new StatsDMessage<Double>(
-                            aspect,
-                            type,
-                            Double.valueOf(value),
-                            sampleRate,
-                            timestamp,
-                            cardinality,
-                            tags) {
-                        @Override
-                        protected void writeValue(StringBuilder builder) {
-                            builder.append(format(NUMBER_FORMATTER, this.value));
-                        }
-                    });
+                    new DoubleStatsDMessage(
+                            aspect, type, value, sampleRate, timestamp, cardinality, tags));
         }
     }
 
@@ -679,13 +723,8 @@ public class NonBlockingStatsDClient implements StatsDClient {
 
         if (Double.isNaN(sampleRate) || !isInvalidSample(sampleRate)) {
             sendMetric(
-                    new StatsDMessage<Long>(
-                            aspect, type, value, sampleRate, timestamp, cardinality, tags) {
-                        @Override
-                        protected void writeValue(StringBuilder builder) {
-                            builder.append(this.value.longValue());
-                        }
-                    });
+                    new LongStatsDMessage(
+                            aspect, type, value, sampleRate, timestamp, cardinality, tags));
         }
     }
 
