@@ -584,8 +584,13 @@ public class NonBlockingStatsDClient implements StatsDClient {
 
         @Override
         protected void writeValue(StringBuilder builder) {
-            double current = value == null ? initial : value.doubleValue();
-            builder.append(NUMBER_FORMATTER.get().format(current));
+            if (value == null) {
+                builder.append(NUMBER_FORMATTER.get().format(initial));
+            } else {
+                // Aggregation can replace a double with a long that is not exactly
+                // representable as a double.
+                builder.append(format(NUMBER_FORMATTER, value));
+            }
         }
     }
 
