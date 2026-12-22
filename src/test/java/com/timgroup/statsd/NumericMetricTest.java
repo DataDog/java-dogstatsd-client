@@ -2,6 +2,7 @@ package com.timgroup.statsd;
 
 import static org.junit.Assert.assertEquals;
 
+import java.util.Collections;
 import org.junit.Test;
 
 public class NumericMetricTest {
@@ -11,6 +12,7 @@ public class NumericMetricTest {
         CapturingClient() {
             super(
                     new NonBlockingStatsDClientBuilder()
+                            .withEnvironmentVariables(Collections.<String, String>emptyMap())
                             .hostname("localhost")
                             .port(8125)
                             .enableTelemetry(false)
@@ -46,6 +48,10 @@ public class NumericMetricTest {
             client.recordGaugeValue("load", 4.125);
             gauge.aggregate(client.last);
             assertEquals("load:4.125|g", render(gauge));
+
+            client.recordGaugeValue("load", 9007199254740993L);
+            gauge.aggregate(client.last);
+            assertEquals("load:9007199254740993|g", render(gauge));
         } finally {
             client.stop();
         }
