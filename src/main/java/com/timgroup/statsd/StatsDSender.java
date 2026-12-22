@@ -75,7 +75,8 @@ public class StatsDSender {
         ByteBuffer buffer = null;
         Telemetry telemetry = getTelemetry(); // attribute snapshot to harness CPU cache
 
-        while (!(buffers.isEmpty() && shutdown)) {
+        // Read shutdown first so an earlier empty observation cannot hide the final enqueue.
+        while (!(shutdown && buffers.isEmpty())) {
             int sizeOfBuffer = 0;
             try {
 
