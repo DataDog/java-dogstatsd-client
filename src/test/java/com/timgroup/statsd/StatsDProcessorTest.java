@@ -1,5 +1,6 @@
 package com.timgroup.statsd;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -26,6 +27,26 @@ public class StatsDProcessorTest {
         if (processor != null) {
             processor.shutdown(false);
         }
+    }
+
+    @Test
+    public void encodes_supplementary_tag_values_without_collisions() {
+        // U+10000 and U+20000 used to produce identical bytes.
+        assertEncoding("hits:1|c|#id:\uD800\uDC00,id:\uD840\uDC00,id:\uDBFF\uDFFF\n");
+    }
+
+    @Test
+    public void unpaired_surrogates_do_not_consume_the_next_character() {
+        assertEncoding("hits:1|c|#id:\uD800,next:\uDC00\n");
+        assertEncoding("trailing\uD800");
+    }
+
+    private static void assertEncoding(String message) {
+        byte[] expected = message.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buffer = ByteBuffer.allocate(expected.length);
+        StatsDProcessor.Encoder encoder = new StatsDProcessor.Encoder(expected.length);
+        encoder.encode(new StringBuilder(message), buffer);
+        assertArrayEquals(expected, buffer.array());
     }
 
     @Test(timeout = 5000L)
