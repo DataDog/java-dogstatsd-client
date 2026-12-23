@@ -168,7 +168,6 @@ public abstract class StatsDProcessor {
                 charBuffer = new char[length];
             }
 
-            // We trust this returns valid UTF-16.
             builder.getChars(0, length, charBuffer, 0);
 
             int blen = 0;
@@ -185,13 +184,15 @@ public abstract class StatsDProcessor {
                     byteBuffer[blen++] = (byte) (224 | (ch >> 12));
                     byteBuffer[blen++] = (byte) (128 | ((ch >> 6) & 63));
                     byteBuffer[blen++] = (byte) (128 | (ch & 63));
-                } else {
-                    // surrogate pair
-                    int decoded = ((ch & 0x3ff) << 10) | (charBuffer[++i] & 0x3ff) | 0x10000;
+                } else if (i + 1 < length && Character.isSurrogatePair(ch, charBuffer[i + 1])) {
+                    int decoded = Character.toCodePoint(ch, charBuffer[++i]);
                     byteBuffer[blen++] = (byte) (240 | (decoded >> 18));
                     byteBuffer[blen++] = (byte) (128 | ((decoded >> 12) & 63));
                     byteBuffer[blen++] = (byte) (128 | ((decoded >> 6) & 63));
                     byteBuffer[blen++] = (byte) (128 | (decoded & 63));
+                } else {
+                    // Match String.getBytes(UTF_8) without consuming the next character.
+                    byteBuffer[blen++] = '?';
                 }
 
                 if (blen > maxPacketSizeBytes) {
